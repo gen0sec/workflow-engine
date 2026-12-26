@@ -51,9 +51,12 @@ type BranchState struct {
 // JoinState tracks a branch waiting at a join step
 type JoinState struct {
 	StepName        string      `json:"step_name"`
-	WaitingBranchID string      `json:"waiting_branch_id"` // The single branch that's waiting
+	WaitingBranchID string      `json:"waiting_branch_id"` // The branch that arrived last
 	Config          *JoinConfig `json:"config"`
 	CreatedAt       time.Time   `json:"created_at"`
+	// Late names the branches that a join with a Count did not wait for. A
+	// branch in it ends when it arrives, so the steps after the join run once.
+	Late []string `json:"late,omitempty"`
 }
 
 // Copy returns a shallow copy of the branch state.
@@ -369,52 +372,15 @@ func (s *executionState) AddBranchToJoin(stepName, branchID string, config *Join
 	}
 }
 
-// IsJoinReady checks if a join step is ready to proceed
-func (s *executionState) IsJoinReady(stepName string) bool {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
+// SetLateBranches records the branches that a completed join did not wait for.
+func (s *executionState) SetLateBranches(stepName string, late []string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 
-	joinState := s.joinStates[stepName]
-	if joinState == nil {
-		return false
+	if joinState := s.joinStates[stepName]; joinState != nil {
+		joinState.WaitingBranchID = ""
+		joinState.Late = late
 	}
-
-	config := joinState.Config
-
-	// If specific branches are specified, check if all are completed (excluding the waiting branch)
-	if len(config.Branches) > 0 {
-		for _, requiredBranch := range config.Branches {
-			// Skip the branch that's currently waiting at the join
-			if requiredBranch == joinState.WaitingBranchID {
-				continue
-			}
-			branchState, exists := s.branchStates[requiredBranch]
-			if !exists || branchState.Status != ExecutionStatusCompleted {
-				return false
-			}
-		}
-		return true
-	}
-
-	// If count is specified, count completed branches (excluding the waiting branch)
-	if config.Count > 0 {
-		completedCount := 0
-		for branchID, branchState := range s.branchStates {
-			if branchID != joinState.WaitingBranchID && branchState.Status == ExecutionStatusCompleted {
-				completedCount++
-			}
-		}
-		return completedCount >= config.Count
-	}
-
-	// Default: wait for at least 2 branches to complete (minimum for a join)
-	completedCount := 0
-	for branchID, branchState := range s.branchStates {
-		if branchID != joinState.WaitingBranchID && branchState.Status == ExecutionStatusCompleted {
-			completedCount++
-		}
-	}
-	return completedCount >= 2
 }
 
 // GetJoinState returns a copy of the join state for a step
@@ -428,6 +394,7 @@ func (s *executionState) GetJoinState(stepName string) *JoinState {
 			WaitingBranchID: joinState.WaitingBranchID,
 			Config:          joinState.Config,
 			CreatedAt:       joinState.CreatedAt,
+			Late:            joinState.Late,
 		}
 	}
 	return nil
@@ -453,6 +420,7 @@ func (s *executionState) GetAllJoinStates() map[string]*JoinState {
 			WaitingBranchID: joinState.WaitingBranchID,
 			Config:          joinState.Config,
 			CreatedAt:       joinState.CreatedAt,
+			Late:            joinState.Late,
 		}
 	}
 	return result
@@ -534,6 +502,7 @@ func copyJoinStates(m map[string]*JoinState) map[string]*JoinState {
 			WaitingBranchID: v.WaitingBranchID,
 			Config:          v.Config,
 			CreatedAt:       v.CreatedAt,
+			Late:            v.Late,
 		}
 	}
 	return copy

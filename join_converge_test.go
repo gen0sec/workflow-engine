@@ -1,0 +1,191 @@
+package workflow
+
+import (
+	"context"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/deepnoodle-ai/workflow/internal/require"
+)
+
+// joinRun builds a workflow that starts with a fork and runs it. "say" stores
+// its text, "slow" does so after 30 ms, "after" counts how often it runs.
+type joinRun struct {
+	steps []*Step
+	after atomic.Int32
+	state map[string]any // what the last "after" step saw
+}
+
+func (j *joinRun) execute(t *testing.T, cp Checkpointer, resume string) (*Execution, *ExecutionResult) {
+	t.Helper()
+	wf, err := New(Options{Name: "converge", Steps: j.steps})
+	require.NoError(t, err)
+	say := func(ctx Context, p map[string]any) (any, error) { return p["text"], nil }
+	reg := NewActivityRegistry()
+	reg.MustRegister(ActivityFunc("say", say))
+	reg.MustRegister(ActivityFunc("slow", func(ctx Context, p map[string]any) (any, error) {
+		time.Sleep(30 * time.Millisecond)
+		return say(ctx, p)
+	}))
+	reg.MustRegister(ActivityFunc("after", func(ctx Context, p map[string]any) (any, error) {
+		j.after.Add(1)
+		seen := map[string]any{}
+		for _, k := range ctx.Keys() {
+			seen[k], _ = ctx.Get(k)
+		}
+		j.state = seen
+		return nil, nil
+	}))
+	opts := []ExecutionOption{WithScriptCompiler(newTestCompiler())}
+	if cp != nil {
+		opts = append(opts, WithCheckpointer(cp))
+	}
+	exec, err := NewExecution(wf, reg, opts...)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var with []ExecuteOption
+	if resume != "" {
+		with = append(with, ResumeFrom(resume))
+	}
+	res, err := exec.Execute(ctx, with...)
+	require.NoError(t, err)
+	return exec, res
+}
+
+func text(name, activity, next string) *Step {
+	return &Step{Name: name, Activity: activity, Parameters: map[string]any{"text": name}, Store: "said", Next: []*Edge{{Step: next}}}
+}
+
+func fork(names ...string) *Step {
+	s := &Step{Name: "start", Activity: "say", Parameters: map[string]any{"text": "start"}, Store: "first"}
+	for _, n := range names {
+		s.Next = append(s.Next, &Edge{Step: n, BranchName: n})
+	}
+	return s
+}
+
+func join(name string, cfg JoinConfig, next string) *Step {
+	return &Step{Name: name, Join: &cfg, Next: []*Edge{{Step: next}}}
+}
+
+func after() *Step { return &Step{Name: "after", Activity: "after"} }
+
+func said(t *testing.T, state map[string]any, branch string) any {
+	t.Helper()
+	vars, ok := state[branch].(map[string]any)
+	if !ok {
+		t.Fatalf("no state of branch %q in %v", branch, state)
+	}
+	return vars["said"]
+}
+
+func TestJoinOfBranchesThatRunIntoIt(t *testing.T) {
+	for name, cfg := range map[string]JoinConfig{
+		"named":           {Branches: []string{"left", "right"}},
+		"all":             {},
+		"count":           {Count: 2},
+		"named and count": {Branches: []string{"left", "right"}, Count: 2},
+	} {
+		for _, slow := range []string{"left", "right"} {
+			t.Run(name+", slow "+slow, func(t *testing.T) {
+				kind := map[string]string{"left": "say", "right": "say", slow: "slow"}
+				j := &joinRun{steps: []*Step{
+					fork("left", "right"), text("left", kind["left"], "merge"), text("right", kind["right"], "merge"),
+					join("merge", cfg, "after"), after(),
+				}}
+				_, res := j.execute(t, nil, "")
+				require.Equal(t, ExecutionStatusCompleted, res.Status)
+				require.Equal(t, int32(1), j.after.Load())
+				require.Equal(t, "left", said(t, j.state, "left"))
+				require.Equal(t, "right", said(t, j.state, "right"))
+				require.Equal(t, "start", j.state["first"])
+				require.Equal(t, "left", j.state["said"], "the branch that goes on must not depend on the timing")
+			})
+		}
+	}
+}
+
+func TestJoinSuspendsWhileAnotherBranchSleeps(t *testing.T) {
+	j := &joinRun{steps: []*Step{
+		fork("nap", "right"),
+		{Name: "nap", Sleep: &SleepConfig{Duration: 50 * time.Millisecond}, Next: []*Edge{{Step: "left"}}},
+		text("left", "say", "merge"), text("right", "say", "merge"),
+		join("merge", JoinConfig{}, "after"), after(),
+	}}
+	cp := newSpikeMemoryCheckpointer()
+	exec, res := j.execute(t, cp, "")
+	require.Equal(t, ExecutionStatusSuspended, res.Status)
+	require.Equal(t, SuspensionReasonSleeping, res.Suspension.Reason)
+	require.Equal(t, int32(0), j.after.Load())
+
+	time.Sleep(60 * time.Millisecond)
+	_, res = j.execute(t, cp, exec.ID())
+	require.Equal(t, ExecutionStatusCompleted, res.Status)
+	require.Equal(t, int32(1), j.after.Load())
+	require.Equal(t, "left", said(t, j.state, "nap"))
+	require.Equal(t, "right", said(t, j.state, "right"))
+}
+
+func TestJoinWithACountRunsTheRestOnce(t *testing.T) {
+	for name, named := range map[string][]string{"named": {"left", "right"}, "all": nil} {
+		t.Run(name, func(t *testing.T) {
+			j := &joinRun{steps: []*Step{
+				fork("left", "right"), text("left", "say", "merge"), text("right", "slow", "merge"),
+				join("merge", JoinConfig{Branches: named, Count: 1}, "after"), after(),
+			}}
+			_, res := j.execute(t, nil, "")
+			require.Equal(t, ExecutionStatusCompleted, res.Status)
+			require.Equal(t, int32(1), j.after.Load())
+		})
+	}
+}
+
+func TestJoinInsideAJoin(t *testing.T) {
+	inner := text("a", "say", "")
+	inner.Next = []*Edge{{Step: "a1", BranchName: "a1"}, {Step: "a2", BranchName: "a2"}}
+	j := &joinRun{steps: []*Step{
+		fork("a", "b"), inner,
+		text("a1", "slow", "inner"), text("a2", "say", "inner"), join("inner", JoinConfig{}, "tail"),
+		text("tail", "slow", "outer"), text("b", "say", "outer"),
+		join("outer", JoinConfig{}, "after"), after(),
+	}}
+	_, res := j.execute(t, nil, "")
+	require.Equal(t, ExecutionStatusCompleted, res.Status)
+	require.Equal(t, int32(1), j.after.Load())
+	require.Equal(t, "tail", said(t, j.state, "a1"))
+	require.Equal(t, "b", said(t, j.state, "b"))
+}
+
+func TestJoinOfABranchThatNeverStartedFails(t *testing.T) {
+	start := fork("left", "right")
+	start.Next[1].Condition = "false"
+	steps := func(cfg JoinConfig) []*Step {
+		return []*Step{start, text("left", "say", "merge"), text("right", "say", "merge"), join("merge", cfg, "after"), after()}
+	}
+	j := &joinRun{steps: steps(JoinConfig{Branches: []string{"left", "right"}})}
+	_, res := j.execute(t, nil, "")
+	require.Equal(t, ExecutionStatusFailed, res.Status)
+	if !strings.Contains(res.Error.Error(), "never started: right") {
+		t.Errorf("error = %v", res.Error)
+	}
+	// Without names the join takes the branches there are.
+	j = &joinRun{steps: steps(JoinConfig{})}
+	_, res = j.execute(t, nil, "")
+	require.Equal(t, ExecutionStatusCompleted, res.Status)
+	require.Equal(t, int32(1), j.after.Load())
+}
+
+func TestJoinOfOneBranchWaitsForTheOthersToEnd(t *testing.T) {
+	left, right := text("left", "say", ""), text("right", "slow", "")
+	left.Next, right.Next = nil, nil
+	start := fork("left", "right")
+	start.Next = append(start.Next, &Edge{Step: "merge", BranchName: "final"})
+	j := &joinRun{steps: []*Step{start, left, right, join("merge", JoinConfig{}, "after"), after()}}
+	_, res := j.execute(t, nil, "")
+	require.Equal(t, ExecutionStatusCompleted, res.Status)
+	require.Equal(t, "left", said(t, j.state, "left"))
+	require.Equal(t, "right", said(t, j.state, "right"))
+}

@@ -383,67 +383,6 @@ func TestExecutionState_GetWaitingBranchIDs(t *testing.T) {
 	require.Contains(t, waiting, "branch-3")
 }
 
-func TestExecutionState_IsJoinReady(t *testing.T) {
-	t.Run("no join state", func(t *testing.T) {
-		state := newExecutionState("exec-1", "wf", nil)
-		require.False(t, state.IsJoinReady("step"))
-	})
-
-	t.Run("specific branches all completed", func(t *testing.T) {
-		state := newExecutionState("exec-1", "wf", nil)
-		state.SetBranchState("pathA", &BranchState{ID: "pathA", Status: ExecutionStatusCompleted})
-		state.SetBranchState("pathB", &BranchState{ID: "pathB", Status: ExecutionStatusCompleted})
-		state.AddBranchToJoin("join-step", "waiter", &JoinConfig{
-			Branches: []string{"pathA", "pathB"},
-		}, nil, nil)
-		require.True(t, state.IsJoinReady("join-step"))
-	})
-
-	t.Run("specific branches not all completed", func(t *testing.T) {
-		state := newExecutionState("exec-1", "wf", nil)
-		state.SetBranchState("pathA", &BranchState{ID: "pathA", Status: ExecutionStatusCompleted})
-		state.SetBranchState("pathB", &BranchState{ID: "pathB", Status: ExecutionStatusRunning})
-		state.AddBranchToJoin("join-step", "waiter", &JoinConfig{
-			Branches: []string{"pathA", "pathB"},
-		}, nil, nil)
-		require.False(t, state.IsJoinReady("join-step"))
-	})
-
-	t.Run("count-based join ready", func(t *testing.T) {
-		state := newExecutionState("exec-1", "wf", nil)
-		state.SetBranchState("p1", &BranchState{ID: "p1", Status: ExecutionStatusCompleted})
-		state.SetBranchState("p2", &BranchState{ID: "p2", Status: ExecutionStatusCompleted})
-		state.AddBranchToJoin("join-step", "waiter", &JoinConfig{
-			Count: 2,
-		}, nil, nil)
-		require.True(t, state.IsJoinReady("join-step"))
-	})
-
-	t.Run("count-based join not ready", func(t *testing.T) {
-		state := newExecutionState("exec-1", "wf", nil)
-		state.SetBranchState("p1", &BranchState{ID: "p1", Status: ExecutionStatusCompleted})
-		state.AddBranchToJoin("join-step", "waiter", &JoinConfig{
-			Count: 2,
-		}, nil, nil)
-		require.False(t, state.IsJoinReady("join-step"))
-	})
-
-	t.Run("default join needs 2 completed", func(t *testing.T) {
-		state := newExecutionState("exec-1", "wf", nil)
-		state.SetBranchState("p1", &BranchState{ID: "p1", Status: ExecutionStatusCompleted})
-		state.SetBranchState("p2", &BranchState{ID: "p2", Status: ExecutionStatusCompleted})
-		state.AddBranchToJoin("join-step", "waiter", &JoinConfig{}, nil, nil)
-		require.True(t, state.IsJoinReady("join-step"))
-	})
-
-	t.Run("default join with only 1 completed", func(t *testing.T) {
-		state := newExecutionState("exec-1", "wf", nil)
-		state.SetBranchState("p1", &BranchState{ID: "p1", Status: ExecutionStatusCompleted})
-		state.AddBranchToJoin("join-step", "waiter", &JoinConfig{}, nil, nil)
-		require.False(t, state.IsJoinReady("join-step"))
-	})
-}
-
 // --- MemoryWorkflowRegistry ---
 
 func TestMemoryWorkflowRegistry(t *testing.T) {

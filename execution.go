@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base32"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,9 +35,9 @@ type ExecutionStatus string
 const (
 	ExecutionStatusPending ExecutionStatus = "pending"
 	ExecutionStatusRunning ExecutionStatus = "running"
-	// ExecutionStatusWaiting is for branches that are blocked mid-run on a
-	// join — their goroutine is parked on an in-process channel and the
-	// execution is still live. Waiting is not a terminal state.
+	// ExecutionStatusWaiting is for branches that arrived at a join and wait
+	// for the others. They have no goroutine; the join either continues them
+	// or ends them. Waiting is not a terminal state.
 	ExecutionStatusWaiting ExecutionStatus = "waiting"
 	// ExecutionStatusSuspended is for branches hard-suspended on a durable
 	// wait (signal-wait, durable sleep). Their goroutine has exited and
@@ -704,6 +706,11 @@ func (e *Execution) run(ctx context.Context) error {
 		}
 	}
 
+	// Nothing is left that could complete these joins.
+	if executionErr == nil && len(e.state.GetSuspendedBranchIDs()) == 0 && len(e.state.GetPausedBranchIDs()) == 0 {
+		executionErr = e.stuckJoinError()
+	}
+
 	// Wait for all branches to complete
 	e.doneWg.Wait()
 
@@ -1004,13 +1011,6 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 	if isCompleted {
 		e.removeActiveBranch(snapshot.BranchID)
 
-		// When a branch completes, check if any joins can now proceed
-		if snapshot.Status == ExecutionStatusCompleted {
-			if err := e.checkAndResumeJoins(ctx); err != nil {
-				return err
-			}
-		}
-
 		// Trigger branch completion callback for successful completion
 		if snapshot.Status == ExecutionStatusCompleted {
 			duration := snapshot.EndTime.Sub(snapshot.StartTime)
@@ -1044,6 +1044,14 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		e.runBranches(ctx, newBranches...)
 	}
 
+	// A finished branch can be the last one that a join waits for. This comes
+	// after the start of the branches it forked into: they may arrive too.
+	if snapshot.Status == ExecutionStatusCompleted {
+		if err := e.checkAndResumeJoins(ctx); err != nil {
+			return err
+		}
+	}
+
 	e.logger.Debug("branch snapshot processed",
 		"active_paths", e.activeBranchCount(),
 		"completed_path", isCompleted,
@@ -1052,228 +1060,293 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 	return nil
 }
 
-// checkAndResumeJoins checks all active joins to see if they can now proceed
+// checkAndResumeJoins completes every join that can now proceed. Completing
+// one ends branches, which can make another one ready.
 func (e *Execution) checkAndResumeJoins(ctx context.Context) error {
-	allJoinStates := e.state.GetAllJoinStates()
-
-	for stepName, joinState := range allJoinStates {
-		if e.state.IsJoinReady(stepName) {
-			if err := e.processJoinCompletion(ctx, stepName, joinState.WaitingBranchID); err != nil {
+	for again := true; again; {
+		again = false
+		for _, step := range e.workflow.Steps() {
+			if step.Join == nil || !e.joinReady(step) {
+				continue
+			}
+			if err := e.processJoinCompletion(ctx, step); err != nil {
 				return err
 			}
+			again = true
 		}
 	}
 	return nil
 }
 
-// processJoinRequest handles a join request from a branch
+// processJoinRequest handles the arrival of a branch at a join
 func (e *Execution) processJoinRequest(ctx context.Context, snapshot branchSnapshot) error {
 	joinReq := snapshot.joinRequest
 	stepName := joinReq.StepName
+	e.removeActiveBranch(snapshot.BranchID)
 
-	e.logger.Debug("processing join request",
-		"step_name", stepName,
-		"branch_id", snapshot.BranchID,
-		"join_config", joinReq.Config)
-
-	// Add branch to join state as the waiting branch
-	e.state.AddBranchToJoin(stepName, snapshot.BranchID, joinReq.Config, joinReq.Variables, joinReq.StepOutputs)
-
-	// Mark branch as waiting at join (but keep it active)
+	status := ExecutionStatusWaiting
+	if js := e.state.GetJoinState(stepName); js != nil && slices.Contains(js.Late, snapshot.BranchID) {
+		status = ExecutionStatusCompleted // the join went on without it
+	} else {
+		e.state.AddBranchToJoin(stepName, snapshot.BranchID, joinReq.Config, joinReq.Variables, joinReq.StepOutputs)
+	}
 	e.state.UpdateBranchState(snapshot.BranchID, func(state *BranchState) {
-		state.Status = ExecutionStatusWaiting
-		state.EndTime = snapshot.EndTime
+		state.Status = status
+		state.CurrentStep = stepName // a resumed execution arrives here again
+		state.EndTime = snapshot.Timestamp
 		state.Variables = joinReq.Variables
+		state.Wait = nil
 	})
-
-	// Check if join is ready to proceed immediately
-	if e.state.IsJoinReady(stepName) {
-		// This branch can proceed immediately
-		return e.processJoinCompletion(ctx, stepName, snapshot.BranchID)
+	if err := e.checkAndResumeJoins(ctx); err != nil {
+		return err
 	}
-
-	// Branch will continue waiting
-	e.logger.Debug("branch waiting for other branches to complete",
-		"step_name", stepName,
-		"waiting_branch", snapshot.BranchID)
-
-	return nil
+	return e.saveCheckpoint(ctx)
 }
 
-// processJoinCompletion handles completion of a join when all required branches have arrived
-func (e *Execution) processJoinCompletion(ctx context.Context, stepName string, triggeringBranchID string) error {
-	joinState := e.state.GetJoinState(stepName)
-	if joinState == nil {
-		return fmt.Errorf("join state not found for step %q", stepName)
-	}
-
-	e.logger.Info("join completed, resuming waiting branch",
-		"step_name", stepName,
-		"waiting_branch", joinState.WaitingBranchID)
-
-	// Get the step to continue from
-	step, ok := e.workflow.GetStep(stepName)
-	if !ok {
-		return fmt.Errorf("join step %q not found in workflow", stepName)
-	}
-
-	// Merge state from completed required branches (already handles branch mappings and nested fields)
-	mergedVariables, err := e.mergeJoinedBranchState(joinState)
-	if err != nil {
-		return fmt.Errorf("failed to merge joined branch state: %w", err)
-	}
-
-	// Find the waiting branch
-	waitingBranchID := joinState.WaitingBranchID
-	continuingBranch, exists := e.getActiveBranch(waitingBranchID)
-	if !exists {
-		return fmt.Errorf("waiting branch %q not found in active branches", waitingBranchID)
-	}
-
-	// Update the waiting branch's variables with merged state
-	for key, value := range mergedVariables {
-		continuingBranch.state.Set(key, value)
-	}
-
-	// Update branch state to show it's running again
-	e.state.UpdateBranchState(waitingBranchID, func(state *BranchState) {
-		state.Status = ExecutionStatusRunning
-		state.Variables = mergedVariables
-		state.EndTime = time.Time{} // Clear end time since branch is continuing
-	})
-
-	// Remove join state as it's now processed
-	e.state.RemoveJoinState(stepName)
-
-	// Handle next steps from the join step for the continuing branch
-	newBranchSpecs, err := e.evaluateJoinNextSteps(ctx, step, mergedVariables)
-	if err != nil {
-		return fmt.Errorf("failed to evaluate next steps for join %q: %w", stepName, err)
-	}
-
-	// Resume the continuing branch with the next step(s)
-	if len(newBranchSpecs) == 1 && newBranchSpecs[0].Name == "" {
-		// Single unnamed branch - continue with the same branch
-		continuingBranch.currentStep = newBranchSpecs[0].Step
-		e.logger.Debug("continuing branch with next step",
-			"branch_id", waitingBranchID,
-			"next_step", newBranchSpecs[0].Step.Name)
-
-		// Send a signal to resume the branch execution
-		continuingBranch.resumeFromJoin <- struct{}{}
-
-	} else if len(newBranchSpecs) > 0 {
-		// Multiple branches or named branches - complete current branch and create new ones
-		e.state.UpdateBranchState(waitingBranchID, func(state *BranchState) {
-			state.Status = ExecutionStatusCompleted
-			state.EndTime = time.Now()
-		})
-		e.removeActiveBranch(waitingBranchID)
-
-		// Create new branches for branching
-		newBranches := make([]*branch, 0, len(newBranchSpecs))
-		for _, spec := range newBranchSpecs {
-			branchID, err := e.state.GenerateBranchID(waitingBranchID, spec.Name)
-			if err != nil {
-				return fmt.Errorf("failed to generate branch ID for joined branch: %w", err)
-			}
-			newBranch := e.createBranchWithVariables(branchID, spec.Step, spec.Variables)
-			newBranches = append(newBranches, newBranch)
+// arrivedBranches returns the ids of the branches that wait at a join, in the
+// order in which they are considered to continue after it: first one that the
+// join does not name, so a branch made only to wait, then the named ones in
+// their order. The choice does not depend on which one arrived first.
+func (e *Execution) arrivedBranches(step *Step) []string {
+	var ids []string
+	for id, state := range e.state.GetBranchStates() {
+		if state.Status == ExecutionStatusWaiting && state.CurrentStep == step.Name {
+			ids = append(ids, id)
 		}
-		e.runBranches(ctx, newBranches...)
-	} else {
-		// No next steps - mark the continuing branch as completed
-		e.state.UpdateBranchState(waitingBranchID, func(state *BranchState) {
-			state.Status = ExecutionStatusCompleted
-			state.EndTime = time.Now()
-		})
-		e.removeActiveBranch(waitingBranchID)
 	}
-
-	return nil
+	slices.SortFunc(ids, func(a, b string) int {
+		return cmp.Or(
+			cmp.Compare(slices.Index(step.Join.Branches, a), slices.Index(step.Join.Branches, b)),
+			cmp.Compare(a, b),
+		)
+	})
+	return ids
 }
 
-// mergeJoinedBranchState stores each branch's variables under specified keys and returns the merged result
-func (e *Execution) mergeJoinedBranchState(joinState *JoinState) (map[string]any, error) {
-	// Get all branch states
-	branchStates := e.state.GetBranchStates()
+// joinReady reports whether a join has all it waits for. A branch is there
+// when it arrived at the join or when it ended.
+func (e *Execution) joinReady(step *Step) bool {
+	arrived := e.arrivedBranches(step)
+	if len(arrived) == 0 {
+		return false
+	}
+	states := e.state.GetBranchStates()
+	completed := func(id string) bool {
+		return states[id] != nil && states[id].Status == ExecutionStatusCompleted
+	}
+	count := step.Join.Count
 
-	// Collect variables from required completed branches
-	var requiredBranches []string
-	if len(joinState.Config.Branches) > 0 {
-		// Use specified branches
-		requiredBranches = joinState.Config.Branches
-	} else {
-		// Use all completed branches except the waiting branch
-		for branchID, branchState := range branchStates {
-			if branchID != joinState.WaitingBranchID && branchState.Status == ExecutionStatusCompleted {
-				requiredBranches = append(requiredBranches, branchID)
+	if named := step.Join.Branches; len(named) > 0 {
+		there := 0
+		for _, id := range named {
+			if completed(id) || slices.Contains(arrived, id) {
+				there++
+			}
+		}
+		return there == len(named) || (count > 0 && there >= count)
+	}
+
+	if count > 0 {
+		ended := 0
+		for id := range states {
+			if completed(id) {
+				ended++
+			}
+		}
+		return len(arrived) >= count || ended >= count
+	}
+
+	if len(e.comingBranches(step)) > 0 {
+		return false
+	}
+	if len(arrived) == 1 {
+		// A branch that waits alone, while the others end instead of leading
+		// here, waits for all of them.
+		for id, state := range states {
+			if id != arrived[0] && !completed(id) && state.Status != ExecutionStatusWaiting {
+				return false
 			}
 		}
 	}
+	return true
+}
 
-	if len(requiredBranches) == 0 {
-		return nil, fmt.Errorf("no required branches found for join")
-	}
-
-	// Create the merged variables map
-	mergedVariables := make(map[string]any)
-
-	// First, handle default branch mappings for required branches without explicit mappings
-	processedBranches := make(map[string]bool)
-	if joinState.Config.BranchMappings != nil {
-		for mappingKey, destination := range joinState.Config.BranchMappings {
-			branchID, variableName := e.parseBranchMapping(mappingKey)
-
-			// Check if this branch is required and completed
-			branchState, exists := branchStates[branchID]
-			if !exists || branchState.Status != ExecutionStatusCompleted {
-				continue // Skip if branch doesn't exist or isn't completed
-			}
-
-			// Skip if this branch is not in the required branches list
-			if !e.isBranchRequired(branchID, requiredBranches) {
+// comingBranches returns the unfinished branches that can still arrive at a join.
+func (e *Execution) comingBranches(step *Step) []string {
+	var ids []string
+	for id, state := range e.state.GetBranchStates() {
+		switch state.Status {
+		case ExecutionStatusCompleted, ExecutionStatusFailed:
+			continue
+		case ExecutionStatusWaiting:
+			if state.CurrentStep == step.Name {
 				continue
 			}
-
-			if variableName == "" {
-				// Store entire branch state (current behavior): "branchID": "destination"
-				pathVariables := copyMap(branchState.Variables)
-				setNestedField(mergedVariables, destination, pathVariables)
-			} else {
-				// Extract specific variable: "branchID.variable": "destination"
-				if value, exists := getNestedField(branchState.Variables, variableName); exists {
-					setNestedField(mergedVariables, destination, value)
-				}
-				// Note: If variable doesn't exist, we silently skip it
-			}
-
-			processedBranches[branchID] = true
+		}
+		if e.canReach(state.CurrentStep, step.Name) {
+			ids = append(ids, id)
 		}
 	}
+	slices.Sort(ids)
+	return ids
+}
 
-	// Handle any required branches that don't have explicit mappings (use branch ID as destination)
-	for _, branchID := range requiredBranches {
-		if processedBranches[branchID] {
-			continue // Already processed
+// canReach reports whether a branch at step from can get to step to.
+func (e *Execution) canReach(from, to string) bool {
+	seen := map[string]bool{}
+	next := []string{from}
+	for len(next) > 0 {
+		name := next[0]
+		next = next[1:]
+		if name == to {
+			return true
 		}
-
-		branchState, exists := branchStates[branchID]
-		if !exists || branchState.Status != ExecutionStatusCompleted {
+		step, ok := e.workflow.GetStep(name)
+		if !ok || seen[name] {
 			continue
 		}
+		seen[name] = true
+		for _, edge := range step.Next {
+			next = append(next, edge.Step)
+		}
+		for _, handler := range step.Catch {
+			next = append(next, handler.Next)
+		}
+	}
+	return false
+}
 
-		// Use branch ID as destination for unmapped branches
-		pathVariables := copyMap(branchState.Variables)
-		setNestedField(mergedVariables, branchID, pathVariables)
-		processedBranches[branchID] = true
+// stuckJoinError describes the joins that wait for branches that never come,
+// or returns nil when no branch waits at a join.
+func (e *Execution) stuckJoinError() error {
+	states := e.state.GetBranchStates()
+	for _, step := range e.workflow.Steps() {
+		if step.Join == nil {
+			continue
+		}
+		arrived := e.arrivedBranches(step)
+		if len(arrived) == 0 {
+			continue
+		}
+		var missing []string
+		for _, id := range step.Join.Branches {
+			if states[id] == nil {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("join %q waits for branches that never started: %s", step.Name, strings.Join(missing, ", "))
+		}
+		return fmt.Errorf("join %q cannot complete: only %s arrived and no other branch is left", step.Name, strings.Join(arrived, ", "))
+	}
+	return nil
+}
+
+// processJoinCompletion merges the state of the joined branches into one of
+// the branches that arrived, which goes on after the join. The others end.
+func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error {
+	arrived := e.arrivedBranches(step)
+	continuing := arrived[0]
+	merged := e.mergeJoinedBranchState(step, arrived)
+	variables := copyMap(e.state.GetBranchStates()[continuing].Variables)
+	if variables == nil {
+		variables = map[string]any{}
+	}
+	for key, value := range merged {
+		variables[key] = value
+	}
+	e.logger.Info("join completed", "step_name", step.Name, "arrived", arrived, "continuing_branch", continuing)
+
+	specs, err := e.evaluateJoinNextSteps(ctx, step, variables)
+	if err != nil {
+		return fmt.Errorf("failed to evaluate next steps for join %q: %w", step.Name, err)
 	}
 
-	if len(processedBranches) == 0 {
-		return nil, fmt.Errorf("no completed required branches found for join")
+	for _, id := range arrived {
+		e.state.UpdateBranchState(id, func(state *BranchState) {
+			state.Status = ExecutionStatusCompleted
+			state.EndTime = time.Now()
+			if id == continuing {
+				state.Variables = variables
+			}
+		})
+	}
+	// Only a join with a Count can complete while a branch is on its way.
+	if late := e.lateBranches(step); len(late) > 0 {
+		e.state.SetLateBranches(step.Name, late)
+	} else {
+		e.state.RemoveJoinState(step.Name)
 	}
 
-	return mergedVariables, nil
+	if len(specs) == 1 && specs[0].Name == "" {
+		// A single unnamed edge: the same branch goes on.
+		e.runBranches(ctx, e.createBranchWithVariables(continuing, specs[0].Step, variables))
+		return nil
+	}
+	newBranches := make([]*branch, 0, len(specs))
+	for _, spec := range specs {
+		branchID, err := e.state.GenerateBranchID(continuing, spec.Name)
+		if err != nil {
+			return fmt.Errorf("failed to generate branch ID for joined branch: %w", err)
+		}
+		newBranches = append(newBranches, e.createBranchWithVariables(branchID, spec.Step, spec.Variables))
+	}
+	e.runBranches(ctx, newBranches...)
+	return nil
+}
+
+// lateBranches returns the branches that a completed join did not wait for:
+// the named ones, or without names all that can still arrive.
+func (e *Execution) lateBranches(step *Step) []string {
+	if step.Join.Count == 0 {
+		return nil
+	}
+	coming := e.comingBranches(step)
+	if len(step.Join.Branches) == 0 {
+		return coming
+	}
+	return slices.DeleteFunc(coming, func(id string) bool { return !slices.Contains(step.Join.Branches, id) })
+}
+
+// mergeJoinedBranchState stores the variables of each joined branch under its
+// mapped keys, or under the branch id when it has no mapping.
+func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[string]any {
+	states := e.state.GetBranchStates()
+	there := func(id string) bool {
+		return states[id] != nil && (states[id].Status == ExecutionStatusCompleted || slices.Contains(arrived, id))
+	}
+
+	joined := step.Join.Branches
+	if len(joined) == 0 {
+		for id := range states {
+			// A branch that alone waited for others that ended is not one of them.
+			if there(id) && (len(arrived) > 1 || id != arrived[0]) {
+				joined = append(joined, id)
+			}
+		}
+		slices.Sort(joined)
+	}
+
+	merged := make(map[string]any)
+	mapped := make(map[string]bool)
+	for mappingKey, destination := range step.Join.BranchMappings {
+		branchID, variableName := e.parseBranchMapping(mappingKey)
+		if !there(branchID) || !slices.Contains(joined, branchID) {
+			continue
+		}
+		mapped[branchID] = true
+		if variableName == "" {
+			setNestedField(merged, destination, copyMap(states[branchID].Variables))
+		} else if value, exists := getNestedField(states[branchID].Variables, variableName); exists {
+			setNestedField(merged, destination, value)
+		}
+	}
+	for _, branchID := range joined {
+		if there(branchID) && !mapped[branchID] {
+			setNestedField(merged, branchID, copyMap(states[branchID].Variables))
+		}
+	}
+	return merged
 }
 
 // parseBranchMapping parses a branch mapping key into branchID and optional variable name
@@ -1289,16 +1362,6 @@ func (e *Execution) parseBranchMapping(mappingKey string) (branchID, variableNam
 	}
 
 	return parts[0], parts[1]
-}
-
-// isBranchRequired checks if a branchID is in the list of required branches
-func (e *Execution) isBranchRequired(branchID string, requiredBranches []string) bool {
-	for _, required := range requiredBranches {
-		if required == branchID {
-			return true
-		}
-	}
-	return false
 }
 
 // evaluateJoinNextSteps evaluates the next steps from a join step

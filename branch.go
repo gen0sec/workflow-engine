@@ -118,9 +118,6 @@ type branch struct {
 	endTime     time.Time
 	state       *BranchLocalState
 
-	// Join coordination
-	resumeFromJoin chan struct{} // Channel to signal resumption from join
-
 	// Pause coordination
 	pauseMu     sync.Mutex
 	paused      bool
@@ -158,7 +155,6 @@ func newBranch(id string, step *Step, opts branchOptions) *branch {
 		status:             ExecutionStatusPending,
 		stepOutputs:        make(map[string]any),
 		state:              state,
-		resumeFromJoin:     make(chan struct{}, 1), // Buffered channel for join resumption
 		signalStore:        opts.SignalStore,
 		executionID:        opts.ExecutionID,
 		initialWait:        opts.InitialWait,
@@ -321,11 +317,11 @@ func (p *branch) Run(ctx context.Context) error {
 			return err
 		}
 
-		// Handle join completion - continue normal execution
-		if result == "join_completed" {
-			// The join completed and this branch was resumed
-			// Continue with normal execution flow (don't store output for join step)
-			continue
+		// The branch is parked at a join. The execution starts a new
+		// goroutine for it, at the step after the join, if it is the one
+		// that continues.
+		if result == joinParkedSentinel {
+			return nil
 		}
 
 		// Handle catch handler results specially
@@ -717,41 +713,30 @@ func (p *branch) handlePauseStep(ctx context.Context, step *Step) (any, error) {
 	return pauseStepSentinel, nil
 }
 
-// handleJoinStep handles execution of a join step
-func (p *branch) handleJoinStep(ctx context.Context, step *Step) (any, error) {
-	p.logger.Debug("handling join step", "step_name", step.Name, "join_config", step.Join)
+// joinParkedSentinel is returned by a join step once the branch has reported
+// that it is there.
+var joinParkedSentinel = &struct{ name string }{"join-parked"}
 
-	// Create join request with current branch state
-	joinRequest := &joinRequest{
-		StepName:    step.Name,
-		Config:      step.Join,
-		Variables:   p.Variables(),
-		StepOutputs: copyMap(p.stepOutputs),
-	}
-
-	// Send join request via branch snapshot
+// handleJoinStep reports the arrival of the branch at a join. The branch does
+// not block there: nothing of it runs until the join completes, so the
+// execution can suspend while another branch sleeps or waits for a signal.
+func (p *branch) handleJoinStep(_ context.Context, step *Step) (any, error) {
+	p.logger.Debug("branch arrived at join", "step_name", step.Name, "join_config", step.Join)
+	p.status = ExecutionStatusWaiting
 	p.updates <- branchSnapshot{
-		BranchID:    p.id,
-		Status:      ExecutionStatusWaiting, // Mark as waiting instead of running
-		StepName:    step.Name,
-		StepOutput:  nil, // No output yet
-		joinRequest: joinRequest,
-		StartTime:   p.startTime,
-		Timestamp:   time.Now(),
+		BranchID: p.id,
+		Status:   ExecutionStatusWaiting,
+		StepName: step.Name,
+		joinRequest: &joinRequest{
+			StepName:    step.Name,
+			Config:      step.Join,
+			Variables:   p.Variables(),
+			StepOutputs: copyMap(p.stepOutputs),
+		},
+		StartTime: p.startTime,
+		Timestamp: time.Now(),
 	}
-
-	p.logger.Debug("sent join request, waiting for other branches", "step_name", step.Name)
-
-	// Wait for the join to complete and this branch to be resumed
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-p.resumeFromJoin:
-		p.logger.Debug("resumed from join", "step_name", step.Name)
-		// The branch's variables have been updated with merged state by the execution
-		// Continue normally - the current step will be updated by the execution
-		return "join_completed", nil
-	}
+	return joinParkedSentinel, nil
 }
 
 // executeStepOnce executes a step once without retry logic

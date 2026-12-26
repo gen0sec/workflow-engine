@@ -88,12 +88,18 @@ type SleepConfig struct {
 
 // JoinConfig configures a step to wait for multiple branches to converge.
 type JoinConfig struct {
-	// Branches specifies which named branches to wait for. If empty,
-	// waits for all active branches.
+	// Branches specifies which named branches to wait for. A branch is
+	// there when it arrives at the join or when it ends. If empty, waits
+	// for all branches that can still arrive, or, when a single branch
+	// waits and no other leads to the join, for all others to end.
+	//
+	// One of the branches that arrived goes on after the join: one that is
+	// not named here if there is one, else the first named one. The others
+	// end. An execution whose join can never complete fails.
 	Branches []string `json:"branches,omitempty"`
 
 	// Count specifies the number of branches to wait for. If 0, waits
-	// for all specified branches.
+	// for all specified branches. A branch that arrives later ends there.
 	Count int `json:"count,omitempty"`
 
 	// BranchMappings specifies where to store branch data. Supports two
