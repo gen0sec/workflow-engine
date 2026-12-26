@@ -3,6 +3,7 @@ package workflow
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,10 @@ type BranchState struct {
 	// history, the mismatch discards the stale entries so they do not
 	// leak into the next activity.
 	ActivityHistoryStep string `json:"activity_history_step,omitempty"`
+	// Stale marks a completed branch of an earlier round of a loop: the
+	// step that started it ran again and did not start it this time. Joins
+	// do not count it.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // JoinState tracks a branch waiting at a join step
@@ -80,6 +85,7 @@ func (p *BranchState) Copy() *BranchState {
 		PauseReason:         p.PauseReason,
 		ActivityHistory:     copyMap(p.ActivityHistory),
 		ActivityHistoryStep: p.ActivityHistoryStep,
+		Stale:               p.Stale,
 	}
 }
 
@@ -212,9 +218,13 @@ func (s *executionState) GenerateBranchID(parentID, branchName string) (string, 
 	if branchName != "" {
 		// Use the provided branch name as the ID
 		branchID = branchName
-		// Check for duplicate branch names
-		if _, exists := s.branchStates[branchID]; exists {
-			return "", fmt.Errorf("duplicate branch name: %q", branchName)
+		// A loop can start a named branch again once it has completed. The
+		// new one takes nothing over from it.
+		if state, exists := s.branchStates[branchID]; exists {
+			if state.Status != ExecutionStatusCompleted {
+				return "", fmt.Errorf("duplicate branch name: %q", branchName)
+			}
+			delete(s.branchStates, branchID)
 		}
 	} else {
 		// Default to generating sequential IDs
@@ -369,6 +379,23 @@ func (s *executionState) AddBranchToJoin(stepName, branchID string, config *Join
 	} else {
 		// Update the existing join state with the new branch ID
 		s.joinStates[stepName].WaitingBranchID = branchID
+	}
+}
+
+// MarkStaleBranches marks the completed branches that an earlier run of step
+// started and this one, which starts the given branches, did not.
+func (s *executionState) MarkStaleBranches(step *Step, started []branchSpec) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	for _, edge := range step.Next {
+		state := s.branchStates[edge.BranchName]
+		if edge.BranchName == "" || state == nil || state.Status != ExecutionStatusCompleted {
+			continue
+		}
+		if !slices.ContainsFunc(started, func(b branchSpec) bool { return b.Name == edge.BranchName }) {
+			state.Stale = true
+		}
 	}
 }
 

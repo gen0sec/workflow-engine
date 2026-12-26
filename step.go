@@ -21,6 +21,7 @@ type Edge struct {
 	Condition string `json:"condition,omitempty"`
 	// BranchName optionally names the branch created when this edge
 	// is followed. Empty means "continue on the current branch".
+	// A loop may start the branch again once it has completed.
 	BranchName string `json:"branch,omitempty"`
 }
 

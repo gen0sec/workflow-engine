@@ -194,7 +194,8 @@ JoinConfig fields: Branches (which branches to wait for), Count
 store branch data using dot notation for both source and destination).
 Branches may lead into the join or end before it: both count as there. One
 arrived branch continues after the join, the others end. A join whose
-branches never come fails the execution.
+branches never come fails the execution. A loop may start a named branch
+again once it completed; a join counts only the branches of that round.
 
 ## Retry
 

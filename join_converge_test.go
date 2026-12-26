@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,6 +39,11 @@ func (j *joinRun) execute(t *testing.T, cp Checkpointer, resume string) (*Execut
 		}
 		j.state = seen
 		return nil, nil
+	}))
+	reg.MustRegister(ActivityFunc("one", func(Context, map[string]any) (any, error) { return 1, nil }))
+	reg.MustRegister(ActivityFunc("add", func(_ Context, p map[string]any) (any, error) {
+		n, err := strconv.Atoi(fmt.Sprint(p["n"]))
+		return n + 1, err
 	}))
 	opts := []ExecutionOption{WithScriptCompiler(newTestCompiler())}
 	if cp != nil {
@@ -188,4 +195,89 @@ func TestJoinOfOneBranchWaitsForTheOthersToEnd(t *testing.T) {
 	require.Equal(t, ExecutionStatusCompleted, res.Status)
 	require.Equal(t, "left", said(t, j.state, "left"))
 	require.Equal(t, "right", said(t, j.state, "right"))
+}
+
+// round counts in the state of the branch that goes on, so it survives a
+// suspend. "again" leads back to the fork until the third round.
+func loopSteps(cfg JoinConfig, rightIf string) []*Step {
+	start := fork("left", "right")
+	start.Next[1].Condition = rightIf
+	left, right := text("left", "say", "merge"), text("right", "slow", "merge")
+	right.Parameters["text"] = "${state.round}"
+	return []*Step{
+		{Name: "init", Activity: "one", Store: "round", Next: []*Edge{{Step: "start"}}},
+		start, left, right, join("merge", cfg, "after"),
+		{Name: "after", Activity: "after", Next: []*Edge{{Step: "count"}}},
+		{Name: "count", Activity: "add", Parameters: map[string]any{"n": "${state.round}"}, Store: "round", Next: []*Edge{{Step: "start", Condition: "state.round < 4"}}},
+	}
+}
+
+func TestALoopStartsItsNamedBranchesAgain(t *testing.T) {
+	for name, cfg := range map[string]JoinConfig{"named": {Branches: []string{"left", "right"}}, "all": {}} {
+		t.Run(name, func(t *testing.T) {
+			j := &joinRun{steps: loopSteps(cfg, "")}
+			_, res := j.execute(t, nil, "")
+			require.Equal(t, ExecutionStatusCompleted, res.Status)
+			require.Equal(t, int32(3), j.after.Load())
+			require.Equal(t, "3", fmt.Sprint(said(t, j.state, "right")), "the join must wait for the branch of this round")
+		})
+	}
+}
+
+func TestAJoinDoesNotCountABranchOfAnEarlierRound(t *testing.T) {
+	j := &joinRun{steps: loopSteps(JoinConfig{Branches: []string{"left", "right"}}, "state.round < 2")}
+	_, res := j.execute(t, nil, "")
+	require.Equal(t, ExecutionStatusFailed, res.Status)
+	require.Equal(t, int32(1), j.after.Load())
+	if !strings.Contains(res.Error.Error(), "never started: right") {
+		t.Errorf("error = %v", res.Error)
+	}
+
+	j = &joinRun{steps: loopSteps(JoinConfig{}, "state.round < 2")}
+	_, res = j.execute(t, nil, "")
+	require.Equal(t, ExecutionStatusCompleted, res.Status)
+	require.Equal(t, int32(3), j.after.Load())
+}
+
+func TestALoopWithASleepInABranchResumesInEachRound(t *testing.T) {
+	steps := loopSteps(JoinConfig{}, "")
+	steps[3] = &Step{Name: "right", Sleep: &SleepConfig{Duration: 30 * time.Millisecond}, Next: []*Edge{{Step: "merge"}}}
+	j := &joinRun{steps: steps}
+	cp := newSpikeMemoryCheckpointer()
+	exec, res := j.execute(t, cp, "")
+	for i := 0; res.Status == ExecutionStatusSuspended && i < 5; i++ {
+		time.Sleep(40 * time.Millisecond)
+		_, res = j.execute(t, cp, exec.ID())
+	}
+	require.Equal(t, ExecutionStatusCompleted, res.Status)
+	require.Equal(t, int32(3), j.after.Load())
+}
+
+func TestABranchThatStillRunsCannotStartAgain(t *testing.T) {
+	steps := loopSteps(JoinConfig{Count: 1}, "")
+	j := &joinRun{steps: steps}
+	_, res := j.execute(t, nil, "")
+	require.Equal(t, ExecutionStatusFailed, res.Status)
+	if !strings.Contains(res.Error.Error(), "duplicate branch name") {
+		t.Errorf("error = %v", res.Error)
+	}
+}
+
+func TestPauseOfABranchThatWaitsAtAJoin(t *testing.T) {
+	ctx := context.Background()
+	j := &joinRun{steps: []*Step{
+		fork("nap", "right"),
+		{Name: "nap", Sleep: &SleepConfig{Duration: 30 * time.Millisecond}, Next: []*Edge{{Step: "merge"}}},
+		text("right", "say", "merge"), join("merge", JoinConfig{}, "after"), after(),
+	}}
+	cp := newSpikeMemoryCheckpointer()
+	exec, _ := j.execute(t, cp, "")
+	require.NoError(t, PauseBranchInCheckpoint(ctx, cp, exec.ID(), "right", "ops"))
+	time.Sleep(40 * time.Millisecond)
+	_, res := j.execute(t, cp, exec.ID())
+	require.Equal(t, ExecutionStatusPaused, res.Status)
+	require.NoError(t, UnpauseBranchInCheckpoint(ctx, cp, exec.ID(), "right"))
+	_, res = j.execute(t, cp, exec.ID())
+	require.Equal(t, ExecutionStatusCompleted, res.Status)
+	require.Equal(t, int32(1), j.after.Load())
 }

@@ -1029,6 +1029,10 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		}
 	}
 
+	if step, ok := e.workflow.GetStep(snapshot.StepName); ok {
+		e.state.MarkStaleBranches(step, snapshot.NewBranches)
+	}
+
 	// Create and execute new branches from branching
 	if len(snapshot.NewBranches) > 0 {
 		newBranches := make([]*branch, 0, len(snapshot.NewBranches))
@@ -1087,6 +1091,8 @@ func (e *Execution) processJoinRequest(ctx context.Context, snapshot branchSnaps
 	status := ExecutionStatusWaiting
 	if js := e.state.GetJoinState(stepName); js != nil && slices.Contains(js.Late, snapshot.BranchID) {
 		status = ExecutionStatusCompleted // the join went on without it
+		// In a loop, the next branch of this name is not late.
+		e.state.SetLateBranches(stepName, slices.DeleteFunc(slices.Clone(js.Late), func(id string) bool { return id == snapshot.BranchID }))
 	} else {
 		e.state.AddBranchToJoin(stepName, snapshot.BranchID, joinReq.Config, joinReq.Variables, joinReq.StepOutputs)
 	}
@@ -1132,7 +1138,7 @@ func (e *Execution) joinReady(step *Step) bool {
 	}
 	states := e.state.GetBranchStates()
 	completed := func(id string) bool {
-		return states[id] != nil && states[id].Status == ExecutionStatusCompleted
+		return states[id] != nil && states[id].Status == ExecutionStatusCompleted && !states[id].Stale
 	}
 	count := step.Join.Count
 
@@ -1163,7 +1169,7 @@ func (e *Execution) joinReady(step *Step) bool {
 		// A branch that waits alone, while the others end instead of leading
 		// here, waits for all of them.
 		for id, state := range states {
-			if id != arrived[0] && !completed(id) && state.Status != ExecutionStatusWaiting {
+			if id != arrived[0] && state.Status != ExecutionStatusCompleted && state.Status != ExecutionStatusWaiting {
 				return false
 			}
 		}
@@ -1230,7 +1236,7 @@ func (e *Execution) stuckJoinError() error {
 		}
 		var missing []string
 		for _, id := range step.Join.Branches {
-			if states[id] == nil {
+			if states[id] == nil || states[id].Stale {
 				missing = append(missing, id)
 			}
 		}
@@ -1278,6 +1284,7 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 		e.state.RemoveJoinState(step.Name)
 	}
 
+	e.state.MarkStaleBranches(step, specs)
 	if len(specs) == 1 && specs[0].Name == "" {
 		// A single unnamed edge: the same branch goes on.
 		e.runBranches(ctx, e.createBranchWithVariables(continuing, specs[0].Step, variables))
@@ -1313,7 +1320,7 @@ func (e *Execution) lateBranches(step *Step) []string {
 func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[string]any {
 	states := e.state.GetBranchStates()
 	there := func(id string) bool {
-		return states[id] != nil && (states[id].Status == ExecutionStatusCompleted || slices.Contains(arrived, id))
+		return states[id] != nil && (states[id].Status == ExecutionStatusCompleted && !states[id].Stale || slices.Contains(arrived, id))
 	}
 
 	joined := step.Join.Branches
