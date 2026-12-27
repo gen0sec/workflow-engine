@@ -27,6 +27,8 @@ type propShape struct {
 	// branch that arrived before the crash arrives again, so which one goes on
 	// is not fixed.
 	noResume bool
+	// afters is how often the step "after" runs, written down by hand.
+	afters int
 }
 
 // propRecorder collects what a run did.
@@ -188,17 +190,17 @@ func propShapes() []propShape {
 		}
 	}
 	return []propShape{
-		{name: "named loop", steps: func() []*Step { return loopSteps(named, "") }},
-		{name: "all loop", steps: func() []*Step { return loopSteps(JoinConfig{}, "") }},
-		{name: "count loop", steps: func() []*Step { return loopSteps(JoinConfig{Count: 2}, "") }},
-		{name: "lanes, join, rest, back", steps: rest},
-		{name: "inner loop in outer join", steps: func() []*Step { return nestedLoop("say", "say") }},
-		{name: "unnamed join in a named one", steps: blocked},
-		{name: "count with a late fork", steps: lateFork, pinned: map[string]int{"a": 25}, noResume: true},
-		{name: "unnamed forks in a loop", steps: unnamedLoop},
-		{name: "sleep in a looped branch", durable: true,
+		{name: "named loop", afters: 3, steps: func() []*Step { return loopSteps(named, "") }},
+		{name: "all loop", afters: 3, steps: func() []*Step { return loopSteps(JoinConfig{}, "") }},
+		{name: "count loop", afters: 3, steps: func() []*Step { return loopSteps(JoinConfig{Count: 2}, "") }},
+		{name: "lanes, join, rest, back", afters: 3, steps: rest},
+		{name: "inner loop in outer join", afters: 1, steps: func() []*Step { return nestedLoop("say", "say") }},
+		{name: "unnamed join in a named one", afters: 1, steps: blocked},
+		{name: "count with a late fork", afters: 1, steps: lateFork, pinned: map[string]int{"a": 25}, noResume: true},
+		{name: "unnamed forks in a loop", afters: 3, steps: unnamedLoop},
+		{name: "sleep in a looped branch", afters: 3, durable: true,
 			steps: sleepRight(&Step{Name: "right", Sleep: &SleepConfig{Duration: 20 * time.Millisecond}})},
-		{name: "pause in a looped branch", durable: true,
+		{name: "pause in a looped branch", afters: 3, durable: true,
 			steps: sleepRight(&Step{Name: "right", Pause: &PauseConfig{Reason: "check"}})},
 	}
 }
@@ -215,9 +217,12 @@ func TestShapesGiveTheSameResultForEveryTiming(t *testing.T) {
 		t.Run(sh.name, func(t *testing.T) {
 			var refAfters []string
 			var refCounts map[string]int
+			ordered := sh.steps
 			for n := 0; n < runs; n++ {
 				seed := int64(n + 1)
 				rng := rand.New(rand.NewSource(seed))
+				// The order of the steps in the definition changes nothing.
+				sh.steps = func() []*Step { return shuffled(ordered(), rand.New(rand.NewSource(seed))) }
 				delays := propDelays(sh, rng)
 				rec := &propRecorder{}
 				var done []string
@@ -232,6 +237,9 @@ func TestShapesGiveTheSameResultForEveryTiming(t *testing.T) {
 				}
 				if res.Status != ExecutionStatusCompleted {
 					t.Fatalf("seed %d, delays %v: status %s: %v", seed, delays, res.Status, res.Error)
+				}
+				if len(rec.afters) != sh.afters {
+					t.Fatalf("seed %d, delays %v: after ran %d times, want %d", seed, delays, len(rec.afters), sh.afters)
 				}
 				if refAfters == nil {
 					refAfters = rec.afters
