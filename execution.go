@@ -1453,12 +1453,13 @@ func (e *Execution) newJoinView(step *Step, states map[string]*BranchState) *joi
 			v.arrivedUnder[ancestor] = append(v.arrivedUnder[ancestor], id)
 		}
 	}
+	blocked := e.blockedWaiters(step, states, v.arrived)
 	for id, state := range states {
 		switch state.Status {
 		case ExecutionStatusCompleted, ExecutionStatusFailed:
 			continue
 		}
-		if slices.Contains(v.arrived, id) || named(id) || !e.canReach(state.CurrentStep, step.Name) {
+		if slices.Contains(v.arrived, id) || named(id) || blocked[id] || !e.canReach(state.CurrentStep, step.Name) {
 			continue
 		}
 		for ancestor := range ancestorsOf(id, states) {
@@ -1511,7 +1512,12 @@ func (v *joinView) there(id string) bool {
 // comingBranches returns the unfinished branches that can still arrive at a join.
 func (e *Execution) comingBranches(step *Step) []string {
 	var ids []string
-	for id, state := range e.state.GetBranchStates() {
+	states := e.state.GetBranchStates()
+	blocked := e.blockedWaiters(step, states, arrivedIn(step, states))
+	for id, state := range states {
+		if blocked[id] {
+			continue
+		}
 		switch state.Status {
 		case ExecutionStatusCompleted, ExecutionStatusFailed:
 			continue
@@ -1526,6 +1532,68 @@ func (e *Execution) comingBranches(step *Step) []string {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+// blockedWaiters returns the branches that wait at another join which cannot
+// complete without a branch that is at this join or on its way to it. Such a
+// branch cannot move before this join does, so it is not coming to it.
+func (e *Execution) blockedWaiters(step *Step, states map[string]*BranchState, arrived []string) map[string]bool {
+	var waiters []string
+	for id, state := range states {
+		if state.Status != ExecutionStatusWaiting || state.CurrentStep == step.Name {
+			continue
+		}
+		if other, ok := e.workflow.GetStep(state.CurrentStep); ok && other.Join != nil {
+			waiters = append(waiters, id)
+		}
+	}
+	if len(waiters) == 0 {
+		return nil
+	}
+	// here are the branches that are at this join or on their way to it, with
+	// the branches that started them.
+	type member struct {
+		step  string
+		names map[string]bool
+	}
+	var here []member
+	for id, state := range states {
+		switch state.Status {
+		case ExecutionStatusCompleted, ExecutionStatusFailed:
+			continue
+		case ExecutionStatusWaiting:
+			if !slices.Contains(arrived, id) {
+				continue
+			}
+		}
+		if !e.canReach(state.CurrentStep, step.Name) {
+			continue
+		}
+		names := ancestorsOf(id, states)
+		if names == nil {
+			names = map[string]bool{}
+		}
+		names[id] = true
+		here = append(here, member{state.CurrentStep, names})
+	}
+	blocked := map[string]bool{}
+	for _, id := range waiters {
+		other, _ := e.workflow.GetStep(states[id].CurrentStep)
+		for _, m := range here {
+			if !e.canReach(m.step, other.Name) {
+				continue
+			}
+			if len(other.Join.Branches) == 0 {
+				blocked[id] = true
+				break
+			}
+			if slices.ContainsFunc(other.Join.Branches, func(n string) bool { return m.names[n] }) {
+				blocked[id] = true
+				break
+			}
+		}
+	}
+	return blocked
 }
 
 // canReach reports whether a branch at step from can get to step to.
