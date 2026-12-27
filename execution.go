@@ -1719,7 +1719,8 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 }
 
 // lateBranches returns the branches that a completed join did not wait for:
-// the named ones, or without names all that can still arrive.
+// the named ones and what they started, or without names all that can still
+// arrive.
 func (e *Execution) lateBranches(step *Step) []string {
 	if step.Join.Count == 0 {
 		return nil
@@ -1728,7 +1729,19 @@ func (e *Execution) lateBranches(step *Step) []string {
 	if len(step.Join.Branches) == 0 {
 		return coming
 	}
-	return slices.DeleteFunc(coming, func(id string) bool { return !slices.Contains(step.Join.Branches, id) })
+	// A branch that a named one started before the join went on is late too.
+	states := e.state.GetBranchStates()
+	return slices.DeleteFunc(coming, func(id string) bool {
+		if slices.Contains(step.Join.Branches, id) {
+			return false
+		}
+		for ancestor := range ancestorsOf(id, states) {
+			if slices.Contains(step.Join.Branches, ancestor) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 // mergeJoinedBranchState stores the variables of each joined branch under its
