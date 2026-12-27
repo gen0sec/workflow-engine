@@ -1022,8 +1022,16 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 	// branch is, and the variables it has there.
 	if snapshot.Advance {
 		e.state.UpdateBranchState(snapshot.BranchID, func(state *BranchState) {
+			if snapshot.Seq <= state.progressSeq {
+				return
+			}
+			state.progressSeq = snapshot.Seq
 			state.CurrentStep = snapshot.NextStep
 			state.Variables = snapshot.Variables
+			// The step that was left took its wait and history with it.
+			state.Wait = nil
+			state.ActivityHistory = nil
+			state.ActivityHistoryStep = ""
 		})
 		return nil
 	}
@@ -1035,9 +1043,15 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		if snapshot.Status == ExecutionStatusCompleted {
 			state.EndTime = snapshot.EndTime
 		}
+		// A snapshot behind the progress that the branch recorded itself must
+		// not move it back, nor clear what a later step owns.
+		if snapshot.Seq <= state.progressSeq {
+			return
+		}
+		state.progressSeq = snapshot.Seq
 		// Advancing past a wait clears any pending wait state on the branch.
 		state.Wait = nil
-		// Advancing past a step clears the activity history — no
+		// Advancing past a step clears the activity history: no
 		// cross-step leakage per FR-16. The step-name scope check in
 		// executeActivity is the primary correctness guarantee; this
 		// clear keeps checkpoints from accumulating stale history.
@@ -1660,6 +1674,17 @@ func (e *Execution) recordBranchProgress(branchID string) {
 	}
 	outputs := copyMap(p.stepOutputs)
 	e.state.UpdateBranchState(branchID, func(state *BranchState) {
+		if state.CurrentStep != p.progressStep {
+			// A wait or history of the step that was left is not the new step's.
+			state.Wait = nil
+		}
+		if state.ActivityHistoryStep != p.progressStep {
+			state.ActivityHistory = nil
+			state.ActivityHistoryStep = ""
+		}
+		if p.progressSeq > state.progressSeq {
+			state.progressSeq = p.progressSeq
+		}
 		state.CurrentStep = p.progressStep
 		state.Variables = p.progressVars
 		for name, output := range outputs {

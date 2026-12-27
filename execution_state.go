@@ -12,7 +12,10 @@ import (
 // BranchState tracks the state of an execution branch. This struct is designed to
 // be fully JSON serializable.
 type BranchState struct {
-	ID string `json:"id"`
+	// progressSeq is the newest move of the branch that was recorded. It is
+	// not saved: a resumed branch counts again from zero.
+	progressSeq int
+	ID          string `json:"id"`
 	// ParentID is the branch that started this one, empty for the first
 	// branch and in checkpoints from before the field existed.
 	ParentID     string          `json:"parent_id,omitempty"`
@@ -77,6 +80,7 @@ func (p *BranchState) Copy() *BranchState {
 	return &BranchState{
 		ID:                  p.ID,
 		ParentID:            p.ParentID,
+		progressSeq:         p.progressSeq,
 		Status:              p.Status,
 		CurrentStep:         p.CurrentStep,
 		StartTime:           p.StartTime,

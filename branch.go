@@ -83,7 +83,10 @@ type branchSnapshot struct {
 	// NextStep is the step the branch runs next and Variables a copy of its
 	// variables at that moment. A snapshot with Advance set carries only
 	// these two: the branch moved to another step without finishing one.
-	NextStep     string
+	NextStep string
+	// Seq numbers the branch's moves. A snapshot older than the progress that
+	// the execution has recorded already must not move the branch back.
+	Seq          int
 	Variables    map[string]any
 	Advance      bool
 	Error        error
@@ -127,6 +130,7 @@ type branch struct {
 	// so a resume never sees a step with the variables of a later one.
 	progressStep string
 	progressVars map[string]any
+	progressSeq  int
 	startTime    time.Time
 	endTime      time.Time
 	state        *BranchLocalState
@@ -234,6 +238,7 @@ func (p *branch) Variables() map[string]any {
 func (p *branch) markProgress() map[string]any {
 	p.progressStep = p.currentStep.Name
 	p.progressVars = p.Variables()
+	p.progressSeq++
 	return p.progressVars
 }
 
@@ -246,6 +251,7 @@ func (p *branch) advance() {
 		Status:    p.status,
 		NextStep:  p.currentStep.Name,
 		Variables: vars,
+		Seq:       p.progressSeq,
 		Advance:   true,
 		StartTime: p.startTime,
 		Timestamp: time.Now(),
@@ -421,6 +427,7 @@ func (p *branch) Run(ctx context.Context) error {
 			nextStep = newBranchSpecs[0].Step.Name
 		}
 		vars := p.Variables()
+		p.progressSeq++
 
 		p.updates <- branchSnapshot{
 			BranchID:    p.id,
@@ -430,6 +437,7 @@ func (p *branch) Run(ctx context.Context) error {
 			NewBranches: pathsToCreate,
 			NextStep:    nextStep,
 			Variables:   vars,
+			Seq:         p.progressSeq,
 			StartTime:   p.startTime,
 			EndTime:     p.endTime,
 			Timestamp:   time.Now(),
