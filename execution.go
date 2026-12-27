@@ -960,15 +960,16 @@ func (e *Execution) registerBranches(kind startKind, parentID string, joined []s
 // carryLateness keeps the late branches of the joins up to date when branches
 // start. The branches that start from a late branch are late too, while they
 // can reach the join. parents are the branches they start from: the one that
-// ended a step, or those that arrived at a join that is completing. A branch
-// of a late name that no late branch started belongs to a new round. A late
+// ended a step, or those that arrived at a join that is completing. Where a
+// late branch meets one that is not late, what goes on is not late: it has the
+// work of the other one too. A branch of a late name that no late branch started belongs to a new round. A late
 // branch that ended without arriving is dropped.
 func (e *Execution) carryLateness(s *executionState, parents []string, branches []*branch) {
 	for name, js := range s.joinStates {
 		if len(js.Late) == 0 {
 			continue
 		}
-		parentLate := slices.ContainsFunc(parents, func(id string) bool { return slices.Contains(js.Late, id) })
+		parentLate := !slices.ContainsFunc(parents, func(id string) bool { return !slices.Contains(js.Late, id) })
 		late := slices.Clone(js.Late)
 		for _, br := range branches {
 			late = slices.DeleteFunc(late, func(id string) bool { return id == br.ID() })
@@ -1802,7 +1803,11 @@ func (e *Execution) stuckJoinError() error {
 // the branches that arrived, which goes on after the join. The others end.
 func (e *Execution) processJoinCompletion(ctx context.Context, step *Step, blocked bool) error {
 	arrived := e.arrivedBranches(step)
+	// A late branch comes from an earlier round and has the variables of it.
 	continuing := arrived[0]
+	if i := slices.IndexFunc(arrived, func(id string) bool { return !e.state.isLate(id) }); i > 0 {
+		continuing = arrived[i]
+	}
 	merged := e.mergeJoinedBranchState(step, arrived, blocked)
 	variables := copyMap(e.state.GetBranchStates()[continuing].Variables)
 	if variables == nil {

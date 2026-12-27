@@ -457,3 +457,51 @@ func TestRandomShapesRunEveryStepOncePerRound(t *testing.T) {
 		t.Fatalf("%d of %d shapes failed (seeds from %d)", failed, count, from)
 	}
 }
+
+// A branch that a join with a Count did not wait for can meet the branches of
+// the next round at another join. What goes on from there is of that round,
+// and the join takes it.
+func TestALateBranchThatMeetsTheNextRoundDoesNotStopIt(t *testing.T) {
+	w := func(n string, next ...string) *Step {
+		s := &Step{Name: n, Activity: "w", Parameters: map[string]any{"text": n}}
+		for _, x := range next {
+			s.Next = append(s.Next, &Edge{Step: x})
+		}
+		return s
+	}
+	for _, slow := range []string{"b", "b x", "b y"} {
+		for seed := int64(1); seed <= 5; seed++ {
+			t.Run(fmt.Sprintf("slow %s/seed %d", slow, seed), func(t *testing.T) {
+				steps := []*Step{
+					w("fork", "a", "b"),
+					w("a", "count1"),
+					w("b", "all"),
+					{Name: "count1", Join: &JoinConfig{Count: 1}, Next: []*Edge{{Step: "after"}}},
+					w("after", "count"),
+					{Name: "count", Activity: "add", Parameters: map[string]any{"n": "${state.round}"}, Store: "round", Next: []*Edge{
+						{Step: "again", Condition: "state.round < 3"},
+						{Step: "end", Condition: "state.round >= 3"},
+					}},
+					w("again", "x", "y"),
+					w("x", "all"),
+					w("y", "all"),
+					{Name: "all", Join: &JoinConfig{}, Next: []*Edge{{Step: "count1"}}},
+					w("end"),
+				}
+				rand.New(rand.NewSource(seed)).Shuffle(len(steps), func(i, j int) { steps[i], steps[j] = steps[j], steps[i] })
+				steps = slices.Insert(steps, 0, &Step{Name: "init", Activity: "one", Store: "round", Next: []*Edge{{Step: "fork"}}})
+				res, counts, err := runShape(steps, func(n string) time.Duration {
+					if slices.Contains(strings.Fields(slow), n) {
+						return 100 * time.Millisecond
+					}
+					return time.Millisecond
+				})
+				require.NoError(t, err)
+				if res.Status != ExecutionStatusCompleted || counts["after"] != 2 || counts["end"] != 1 {
+					t.Fatalf("status %s, error %v, after ran %d times, want 2, end %d times, want 1 (%v)",
+						res.Status, res.Error, counts["after"], counts["end"], counts)
+				}
+			})
+		}
+	}
+}

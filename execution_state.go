@@ -489,6 +489,19 @@ func (s *executionState) SetLateBranches(stepName string, late []string) {
 	s.setLateBranches(stepName, late)
 }
 
+// isLate reports whether a join went on without the branch, which can still
+// arrive there.
+func (s *executionState) isLate(branchID string) bool {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	for _, js := range s.joinStates {
+		if slices.Contains(js.Late, branchID) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *executionState) setLateBranches(stepName string, late []string) {
 	if joinState := s.joinStates[stepName]; joinState != nil {
 		joinState.WaitingBranchID = ""
