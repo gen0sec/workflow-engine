@@ -306,25 +306,32 @@ func TestTheOrderOfTheStepsChangesNoResult(t *testing.T) {
 						}
 						checkShuffleResult(t, where, sh, rres, counts)
 						// A step that was running at the crash may run again, and so
-						// may the step a branch ran between the state that a
-						// checkpoint holds and the moment it was saved.
-						running := 0
-						for _, b := range loadedCheckpoint(t, cps[i]).BranchStates {
-							if b.Status == ExecutionStatusRunning {
-								running++
+						// may the step after it, when the checkpoint is older than the
+						// branch. Each running branch accounts for one repeat, at its
+						// step or the next one.
+						wf := loadedCheckpoint(t, cps[i])
+						allowed, running := map[string]int{}, 0
+						for _, b := range wf.BranchStates {
+							if b.Status != ExecutionStatusRunning {
+								continue
+							}
+							running++
+							allowed[b.CurrentStep]++
+							if cur, ok := resumedWorkflowStep(steps, b.CurrentStep); ok {
+								for _, next := range cur.successors() {
+									allowed[next]++
+								}
 							}
 						}
-						allowed := max(2, running)
 						excess := 0
 						for k, want := range sh.counts {
-							excess += counts[k] - want
-						}
-						if excess > allowed {
-							states := map[string]string{}
-							for id, b := range loadedCheckpoint(t, cps[i]).BranchStates {
-								states[id] = fmt.Sprint(b.Status, "@", b.CurrentStep)
+							if counts[k] > want+allowed[k] {
+								t.Fatalf("%s: %s ran %d times, want %d and at most %d repeats: %v", where, k, counts[k], want, allowed[k], counts)
 							}
-							t.Fatalf("%s: %d repeated runs, %d branches running at the crash: %v\n%v", where, excess, allowed, counts, states)
+							excess += max(0, counts[k]-want)
+						}
+						if excess > running {
+							t.Fatalf("%s: %d repeated runs, %d branches running at the crash: %v", where, excess, running, counts)
 						}
 						if loadedCheckpoint(t, cps[i]).Status == ExecutionStatusCompleted {
 							continue
@@ -367,4 +374,13 @@ func TestEveryOrderOfASmallShapeGivesTheSameResult(t *testing.T) {
 		checkShuffleResult(t, "order "+strings.Join(order, " "), sh, res, shuffleCounts(rig.done))
 		require.Equal(t, []ExecutionStatus{ExecutionStatusCompleted}, rec.finished)
 	}
+}
+
+func resumedWorkflowStep(steps []*Step, name string) (*Step, bool) {
+	for _, s := range steps {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return nil, false
 }
