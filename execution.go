@@ -1113,7 +1113,14 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			state.PauseRequested = true
 			state.PauseReason = snapshot.pauseRequest.Reason
 			state.EndTime = snapshot.EndTime
-			if activeBranch, exists := e.getActiveBranch(snapshot.BranchID); exists {
+			if snapshot.Seq > state.progressSeq {
+				// The pause came with a move to another step.
+				state.progressSeq = snapshot.Seq
+				state.Wait = nil
+				state.ActivityHistory = nil
+				state.ActivityHistoryStep = ""
+				state.Variables = snapshot.Variables
+			} else if activeBranch, exists := e.getActiveBranch(snapshot.BranchID); exists {
 				state.Variables = activeBranch.Variables()
 			}
 		})

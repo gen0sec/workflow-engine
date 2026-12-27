@@ -245,7 +245,7 @@ func (p *branch) markProgress() map[string]any {
 }
 
 // advance reports a move to another step that finished no step: a catch
-// handler, a wait_signal timeout route or a pause step.
+// handler or a wait_signal timeout route.
 func (p *branch) advance() {
 	vars := p.markProgress()
 	p.updates <- branchSnapshot{
@@ -283,7 +283,7 @@ func (p *branch) Run(ctx context.Context) error {
 		if paused, reason := p.checkPause(); paused {
 			p.status = ExecutionStatusPaused
 			p.endTime = time.Now()
-			p.updates <- branchSnapshot{
+			snapshot := branchSnapshot{
 				BranchID: p.id,
 				Status:   ExecutionStatusPaused,
 				StepName: p.currentStep.Name,
@@ -295,6 +295,14 @@ func (p *branch) Run(ctx context.Context) error {
 				EndTime:   p.endTime,
 				Timestamp: time.Now(),
 			}
+			// A pause step moved the branch on: the move and the pause are one
+			// message, so no checkpoint has the one without the other.
+			if p.progressStep != p.currentStep.Name {
+				snapshot.Variables = p.markProgress()
+				snapshot.NextStep = p.currentStep.Name
+				snapshot.Seq = p.progressSeq
+			}
+			p.updates <- snapshot
 			return nil
 		}
 
@@ -381,7 +389,6 @@ func (p *branch) Run(ctx context.Context) error {
 		// step. Continue the loop so the top-of-loop pause check
 		// emits the Paused snapshot.
 		if result == pauseStepSentinel {
-			p.advance()
 			continue
 		}
 
