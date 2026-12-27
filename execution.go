@@ -1713,7 +1713,11 @@ func (e *Execution) recordBranchProgress(branchID string) {
 	if !ok || p.progressStep == "" {
 		return
 	}
-	outputs := copyMap(p.stepOutputs)
+	outputs := make(map[string]any, len(p.unrecorded))
+	for _, name := range p.unrecorded {
+		outputs[name] = p.stepOutputs[name]
+	}
+	p.unrecorded = p.unrecorded[:0]
 	e.state.UpdateBranchState(branchID, func(state *BranchState) {
 		if state.CurrentStep != p.progressStep {
 			// A wait or history of the step that was left is not the new step's.

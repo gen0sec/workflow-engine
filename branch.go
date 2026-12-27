@@ -131,9 +131,11 @@ type branch struct {
 	progressStep string
 	progressVars map[string]any
 	progressSeq  int
-	startTime    time.Time
-	endTime      time.Time
-	state        *BranchLocalState
+	// unrecorded names the steps whose output the state does not hold yet.
+	unrecorded []string
+	startTime  time.Time
+	endTime    time.Time
+	state      *BranchLocalState
 
 	// Pause coordination
 	pauseMu     sync.Mutex
@@ -385,6 +387,7 @@ func (p *branch) Run(ctx context.Context) error {
 
 		// Store step output
 		p.stepOutputs[currentStep.Name] = result
+		p.unrecorded = append(p.unrecorded, currentStep.Name)
 
 		// Handle branch branching (state is now current)
 		newBranchSpecs, err := p.handleBranching(ctx)

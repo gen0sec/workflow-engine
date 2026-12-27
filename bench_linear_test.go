@@ -7,7 +7,12 @@ import (
 )
 
 func BenchmarkLinearRunWithVariables(b *testing.B) {
-	const stepCount = 50
+	for _, stepCount := range []int{50, 200} {
+		b.Run(fmt.Sprintf("%d_steps", stepCount), func(b *testing.B) { benchLinear(b, stepCount) })
+	}
+}
+
+func benchLinear(b *testing.B, stepCount int) {
 	steps := make([]*Step, 0, stepCount)
 	for i := 0; i < stepCount; i++ {
 		step := &Step{Name: fmt.Sprintf("s%d", i), Activity: "noop"}
