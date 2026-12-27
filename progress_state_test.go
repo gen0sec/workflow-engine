@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -113,6 +114,10 @@ func TestACheckpointAfterAWaitTimedOutHasNoWait(t *testing.T) {
 	first := len(rig.cps)
 	require.Equal(t, ExecutionStatusCompleted, run(true).Status)
 
+	// A checkpoint saved once the timeout route ran must not name the wait
+	// step: a resume would wait there again, and a signal sent in the
+	// meantime would run the route and the signal's path both.
+	routed := 0
 	for i := first; i < len(rig.cps); i++ {
 		var cp Checkpoint
 		require.NoError(t, json.Unmarshal(rig.cps[i], &cp))
@@ -120,7 +125,12 @@ func TestACheckpointAfterAWaitTimedOutHasNoWait(t *testing.T) {
 		if main.CurrentStep != "wait" {
 			require.True(t, main.Wait == nil, "checkpoint %d at step %q keeps the wait", i, main.CurrentStep)
 		}
+		if slices.Contains(rig.done[:rig.seen[i]], "late=late") {
+			routed++
+			require.True(t, main.CurrentStep != "wait", "checkpoint %d is after the route ran but names the wait step", i)
+		}
 	}
+	require.True(t, routed > 0)
 }
 
 func TestARestartedBranchTakesTheParentThatStartedItNow(t *testing.T) {
