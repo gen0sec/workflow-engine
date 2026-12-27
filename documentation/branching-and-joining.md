@@ -138,8 +138,8 @@ variable name in the joining branch (destination).
 A named branch may end by starting other branches that go on to the join. Then
 the join waits for all of them, and the named branch is represented by their
 variables. When several of them arrive, their variables are merged in the order
-of their branch ids, and a later one replaces an earlier one where they share
-a name.
+of their start, then of their branch ids, and a later one replaces an earlier
+one where they share a name.
 
 A branch belongs to a name only for the start of that name that began it. A
 loop that starts the name again begins a new branch, and the join of the next
@@ -148,6 +148,13 @@ sibling that has the same name in another round.
 
 A branch that waits at another join does not hold up this join when that join
 needs a branch that is here, or on its way here.
+
+The order of the steps in the definition decides nothing. A join that is ready
+on its own is completed first. Only when none is, the engine leaves out the
+branches that wait at an outer join and completes the innermost join that is
+then ready: the one whose branches were started last. Where two joins have the
+same scope, or where it is not known, no join is completed by a guess. The run
+ends with an error that names what waits.
 
 A join without `Branches` takes the variables of every branch that arrived.
 Only the names listed in `Branches` are replaced by the variables of the
@@ -176,6 +183,10 @@ After the join completes, a branch that is still running is late. The branches
 that a late branch starts are late too. A late branch that arrives at the join
 ends there and does not run the steps after it. A join in a loop accepts
 the next round again.
+
+A branch that a named branch started before the join went on is late as well.
+A late branch stays late when the run resumes from a checkpoint, and when it
+arrives at an inner join, the branch that goes on from there is late too.
 
 ## Each loops (fan-out over a collection)
 
@@ -292,4 +303,12 @@ way to read another branch's state directly.
 ## Resuming
 
 A run resumes from its last checkpoint. If every branch in that checkpoint had
-completed, the run is finished and resuming does not run a step again.
+completed, the run is finished and resuming does not run a step again. It ends
+the normal way: the callbacks run and the last checkpoint is saved as
+completed.
+
+A checkpoint that was saved by an older version has no start numbers. They are
+given when it loads: a parent before its branches, then by branch id. The parents
+of a branch are rebuilt from its parent id. Where a branch name was used again,
+this can fail to tell a branch from its parent, and a join that depends on it
+may end with the error above.
