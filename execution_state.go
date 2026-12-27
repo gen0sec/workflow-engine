@@ -217,29 +217,50 @@ func (s *executionState) NextBranchID(baseID string) string {
 	return baseID + "-" + fmt.Sprintf("%d", s.pathCounter)
 }
 
-// GenerateBranchID creates a branch ID, using branchName if provided, otherwise generating a sequential ID
+// GenerateBranchID creates a branch ID, using branchName if provided, otherwise
+// generating a sequential ID. A name that a branch that has not completed
+// holds is refused.
 func (s *executionState) GenerateBranchID(parentID, branchName string) (string, error) {
+	branchID := s.NewBranchID(parentID, branchName)
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	if err := s.nameFree(branchID, branchName); err != nil {
+		return "", err
+	}
+	return branchID, nil
+}
+
+// NewBranchID returns the ID of a branch: its name if it has one, otherwise a
+// sequential ID. It changes no branch. The name is checked when the branch is
+// registered, at which time the branch that started it has ended.
+func (s *executionState) NewBranchID(parentID, branchName string) string {
+	if branchName != "" {
+		return branchName
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	var branchID string
-	if branchName != "" {
-		// Use the provided branch name as the ID
-		branchID = branchName
-		// A loop can start a named branch again once it has completed. The
-		// new one takes nothing over from it.
-		if state, exists := s.branchStates[branchID]; exists {
-			if state.Status != ExecutionStatusCompleted {
-				return "", fmt.Errorf("duplicate branch name: %q", branchName)
-			}
-			delete(s.branchStates, branchID)
-		}
-	} else {
-		// Default to generating sequential IDs
-		s.pathCounter++
-		branchID = parentID + "-" + fmt.Sprintf("%d", s.pathCounter)
+	s.pathCounter++
+	return parentID + "-" + fmt.Sprintf("%d", s.pathCounter)
+}
+
+// nameFree reports an error if a named branch is taken. A loop can start a
+// named branch again once it has completed: the new one takes nothing over
+// from it.
+func (s *executionState) nameFree(branchID, branchName string) error {
+	if state, exists := s.branchStates[branchID]; branchName != "" && exists && state.Status != ExecutionStatusCompleted {
+		return fmt.Errorf("duplicate branch name: %q", branchName)
 	}
-	return branchID, nil
+	return nil
+}
+
+// apply runs fn with the state locked, so that everything fn changes becomes
+// visible at once, to a checkpoint too.
+func (s *executionState) apply(fn func(s *executionState)) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	fn(s)
 }
 
 // SetBranchState sets or updates a branch state
@@ -376,6 +397,10 @@ func (s *executionState) AddBranchToJoin(stepName, branchID string, config *Join
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	s.addBranchToJoin(stepName, branchID, config)
+}
+
+func (s *executionState) addBranchToJoin(stepName, branchID string, config *JoinConfig) {
 	// Create join state if it doesn't exist
 	if s.joinStates[stepName] == nil {
 		s.joinStates[stepName] = &JoinState{
@@ -396,6 +421,10 @@ func (s *executionState) MarkStaleBranches(step *Step, started []branchSpec) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	s.markStaleBranches(step, started)
+}
+
+func (s *executionState) markStaleBranches(step *Step, started []branchSpec) {
 	for _, edge := range step.Next {
 		state := s.branchStates[edge.BranchName]
 		if edge.BranchName == "" || state == nil || state.Status != ExecutionStatusCompleted {
@@ -412,6 +441,10 @@ func (s *executionState) SetLateBranches(stepName string, late []string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	s.setLateBranches(stepName, late)
+}
+
+func (s *executionState) setLateBranches(stepName string, late []string) {
 	if joinState := s.joinStates[stepName]; joinState != nil {
 		joinState.WaitingBranchID = ""
 		joinState.Late = late
@@ -440,6 +473,10 @@ func (s *executionState) RemoveJoinState(stepName string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	s.removeJoinState(stepName)
+}
+
+func (s *executionState) removeJoinState(stepName string) {
 	delete(s.joinStates, stepName)
 }
 

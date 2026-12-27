@@ -865,67 +865,102 @@ func outputBranch(out *Output, states map[string]*BranchState) (string, *BranchS
 // runBranches begins executing one or more new execution branches in goroutines.
 // It does not wait for the branches to complete.
 func (e *Execution) runBranches(ctx context.Context, parentID string, branches ...*branch) {
-	for _, br := range branches {
-		branchID := br.ID()
-		e.addActiveBranch(branchID, br)
-		startTime := time.Now()
+	_ = e.registerBranches(parentID, false, nil, branches...)
+	e.launchBranches(ctx, branches...)
+}
 
-		// Preserve prior BranchState fields (step outputs, pending Wait,
-		// pause flag, activity history) when a resumed branch is being
-		// restarted. A freshly-created branch has no prior state, so
-		// this collapses to the initial set.
-		existing := e.state.GetBranchStates()[branchID]
-		parent := parentID
-		var (
-			stepOutputs         map[string]any
-			pendingWait         *WaitState
-			priorStart          time.Time
-			pauseRequested      bool
-			pauseReason         string
-			activityHistory     map[string]any
-			activityHistoryStep string
-		)
-		if existing != nil {
-			if parent == "" {
-				parent = existing.ParentID
+// registerBranches writes the states of all the branches in one step, with
+// what with changes before them, so that no checkpoint sees one without the
+// other. A branch that is started again after a restart keeps what it had
+// recorded; a fresh one takes nothing over from a branch of the same id.
+// A fresh branch whose name a branch that has not completed holds is refused,
+// and none is registered.
+func (e *Execution) registerBranches(parentID string, fresh bool, with func(s *executionState), branches ...*branch) (err error) {
+	e.state.apply(func(s *executionState) {
+		if with != nil {
+			with(s)
+		}
+		if fresh {
+			for _, br := range branches {
+				if err = s.nameFree(br.ID(), br.ID()); err != nil {
+					return
+				}
 			}
-			stepOutputs = existing.StepOutputs
-			pendingWait = existing.Wait
-			priorStart = existing.StartTime
-			pauseRequested = existing.PauseRequested
-			pauseReason = existing.PauseReason
-			activityHistory = existing.ActivityHistory
-			activityHistoryStep = existing.ActivityHistoryStep
 		}
-		if stepOutputs == nil {
-			stepOutputs = map[string]any{}
+		for _, br := range branches {
+			s.registerBranch(parentID, fresh, br)
 		}
-		if priorStart.IsZero() {
-			priorStart = startTime
-		}
+	})
+	return err
+}
 
-		e.state.SetBranchState(branchID, &BranchState{
-			ID:                  branchID,
-			ParentID:            parent,
-			Status:              ExecutionStatusRunning,
-			CurrentStep:         br.CurrentStep().Name,
-			StartTime:           priorStart,
-			StepOutputs:         stepOutputs,
-			Variables:           br.Variables(), // Store branch's current variables
-			Wait:                pendingWait,
-			PauseRequested:      pauseRequested,
-			PauseReason:         pauseReason,
-			ActivityHistory:     activityHistory,
-			ActivityHistoryStep: activityHistoryStep,
-		})
+// registerBranch preserves prior BranchState fields (step outputs, pending
+// Wait, pause flag, activity history) when a resumed branch is being
+// restarted. A freshly-created branch has no prior state, so this collapses to
+// the initial set.
+func (s *executionState) registerBranch(parentID string, fresh bool, br *branch) {
+	branchID := br.ID()
+	existing := s.branchStates[branchID]
+	if fresh {
+		existing = nil
+	}
+	parent := parentID
+	var (
+		stepOutputs         map[string]any
+		pendingWait         *WaitState
+		priorStart          time.Time
+		pauseRequested      bool
+		pauseReason         string
+		activityHistory     map[string]any
+		activityHistoryStep string
+	)
+	if existing != nil {
+		if parent == "" {
+			parent = existing.ParentID
+		}
+		stepOutputs = existing.StepOutputs
+		pendingWait = existing.Wait
+		priorStart = existing.StartTime
+		pauseRequested = existing.PauseRequested
+		pauseReason = existing.PauseReason
+		activityHistory = existing.ActivityHistory
+		activityHistoryStep = existing.ActivityHistoryStep
+	}
+	if stepOutputs == nil {
+		stepOutputs = map[string]any{}
+	}
+	if priorStart.IsZero() {
+		priorStart = time.Now()
+	}
+
+	s.branchStates[branchID] = (&BranchState{
+		ID:                  branchID,
+		ParentID:            parent,
+		Status:              ExecutionStatusRunning,
+		CurrentStep:         br.CurrentStep().Name,
+		StartTime:           priorStart,
+		StepOutputs:         stepOutputs,
+		Variables:           br.Variables(), // Store branch's current variables
+		Wait:                pendingWait,
+		PauseRequested:      pauseRequested,
+		PauseReason:         pauseReason,
+		ActivityHistory:     activityHistory,
+		ActivityHistoryStep: activityHistoryStep,
+	}).Copy()
+}
+
+// launchBranches starts registered branches in goroutines.
+func (e *Execution) launchBranches(ctx context.Context, branches ...*branch) {
+	for _, br := range branches {
+		e.addActiveBranch(br.ID(), br)
 
 		// Trigger branch start callback
 		e.executionCallbacks.BeforeBranchExecution(ctx, &BranchExecutionEvent{
 			ExecutionID:  e.state.ID(),
 			WorkflowName: e.workflow.Name(),
-			BranchID:     branchID,
+			BranchID:     br.ID(),
 			Status:       ExecutionStatusRunning,
-			StartTime:    startTime,
+			StartTime:    time.Now(),
 			CurrentStep:  br.CurrentStep().Name,
 			StepOutputs:  map[string]any{},
 		})
@@ -935,6 +970,36 @@ func (e *Execution) runBranches(ctx context.Context, parentID string, branches .
 			defer e.doneWg.Done()
 			p.Run(ctx)
 		}(br)
+	}
+}
+
+// recordSnapshot applies a branch's snapshot to its state.
+func recordSnapshot(state *BranchState, snapshot branchSnapshot) {
+	state.StepOutputs[snapshot.StepName] = snapshot.StepOutput
+	state.Status = snapshot.Status
+	if snapshot.Status == ExecutionStatusCompleted {
+		state.EndTime = snapshot.EndTime
+	}
+	// A snapshot behind the progress that the branch recorded itself must
+	// not move it back, nor clear what a later step owns.
+	if snapshot.Seq <= state.progressSeq {
+		return
+	}
+	state.progressSeq = snapshot.Seq
+	// Advancing past a wait clears any pending wait state on the branch.
+	state.Wait = nil
+	// Advancing past a step clears the activity history: no
+	// cross-step leakage per FR-16. The step-name scope check in
+	// executeActivity is the primary correctness guarantee; this
+	// clear keeps checkpoints from accumulating stale history.
+	state.ActivityHistory = nil
+	state.ActivityHistoryStep = ""
+
+	// The next step comes with the variables the branch had when it
+	// moved there, so the two never come from different moments.
+	state.Variables = snapshot.Variables
+	if snapshot.NextStep != "" {
+		state.CurrentStep = snapshot.NextStep
 	}
 }
 
@@ -1039,35 +1104,28 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		return nil
 	}
 
-	// Store step output and update status
-	e.state.UpdateBranchState(snapshot.BranchID, func(state *BranchState) {
-		state.StepOutputs[snapshot.StepName] = snapshot.StepOutput
-		state.Status = snapshot.Status
-		if snapshot.Status == ExecutionStatusCompleted {
-			state.EndTime = snapshot.EndTime
-		}
-		// A snapshot behind the progress that the branch recorded itself must
-		// not move it back, nor clear what a later step owns.
-		if snapshot.Seq <= state.progressSeq {
-			return
-		}
-		state.progressSeq = snapshot.Seq
-		// Advancing past a wait clears any pending wait state on the branch.
-		state.Wait = nil
-		// Advancing past a step clears the activity history: no
-		// cross-step leakage per FR-16. The step-name scope check in
-		// executeActivity is the primary correctness guarantee; this
-		// clear keeps checkpoints from accumulating stale history.
-		state.ActivityHistory = nil
-		state.ActivityHistoryStep = ""
+	// Create the branches that this one starts, so that its end and their
+	// states can be recorded in one step.
+	newBranches := make([]*branch, 0, len(snapshot.NewBranches))
+	for _, spec := range snapshot.NewBranches {
+		branchID := e.state.NewBranchID(snapshot.BranchID, spec.Name)
+		// Use the specific variables from the branch spec (copied from parent branch)
+		newBranches = append(newBranches, e.createBranchWithVariables(branchID, spec.Step, spec.Variables))
+	}
 
-		// The next step comes with the variables the branch had when it
-		// moved there, so the two never come from different moments.
-		state.Variables = snapshot.Variables
-		if snapshot.NextStep != "" {
-			state.CurrentStep = snapshot.NextStep
+	// Store step output and update status
+	step, hasStep := e.workflow.GetStep(snapshot.StepName)
+	err := e.registerBranches(snapshot.BranchID, true, func(s *executionState) {
+		if state, ok := s.branchStates[snapshot.BranchID]; ok {
+			recordSnapshot(state, snapshot)
 		}
-	})
+		if hasStep {
+			s.markStaleBranches(step, snapshot.NewBranches)
+		}
+	}, newBranches...)
+	if err != nil {
+		return fmt.Errorf("failed to generate branch ID: %w", err)
+	}
 
 	// Remove completed or failed branches, but keep waiting branches
 	isCompleted := snapshot.Status == ExecutionStatusCompleted || snapshot.Status == ExecutionStatusFailed
@@ -1093,24 +1151,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		}
 	}
 
-	if step, ok := e.workflow.GetStep(snapshot.StepName); ok {
-		e.state.MarkStaleBranches(step, snapshot.NewBranches)
-	}
-
-	// Create and execute new branches from branching
-	if len(snapshot.NewBranches) > 0 {
-		newBranches := make([]*branch, 0, len(snapshot.NewBranches))
-		for _, spec := range snapshot.NewBranches {
-			branchID, err := e.state.GenerateBranchID(snapshot.BranchID, spec.Name)
-			if err != nil {
-				return fmt.Errorf("failed to generate branch ID: %w", err)
-			}
-			// Use the specific variables from the branch spec (copied from parent branch)
-			newBranch := e.createBranchWithVariables(branchID, spec.Step, spec.Variables)
-			newBranches = append(newBranches, newBranch)
-		}
-		e.runBranches(ctx, snapshot.BranchID, newBranches...)
-	}
+	e.launchBranches(ctx, newBranches...)
 
 	// A finished branch can be the last one that a join waits for. This comes
 	// after the start of the branches it forked into: they may arrive too.
@@ -1152,20 +1193,23 @@ func (e *Execution) processJoinRequest(ctx context.Context, snapshot branchSnaps
 	stepName := joinReq.StepName
 	e.removeActiveBranch(snapshot.BranchID)
 
-	status := ExecutionStatusWaiting
-	if js := e.state.GetJoinState(stepName); js != nil && slices.Contains(js.Late, snapshot.BranchID) {
-		status = ExecutionStatusCompleted // the join went on without it
-		// In a loop, the next branch of this name is not late.
-		e.state.SetLateBranches(stepName, slices.DeleteFunc(slices.Clone(js.Late), func(id string) bool { return id == snapshot.BranchID }))
-	} else {
-		e.state.AddBranchToJoin(stepName, snapshot.BranchID, joinReq.Config, joinReq.Variables, joinReq.StepOutputs)
-	}
-	e.state.UpdateBranchState(snapshot.BranchID, func(state *BranchState) {
-		state.Status = status
-		state.CurrentStep = stepName // a resumed execution arrives here again
-		state.EndTime = snapshot.Timestamp
-		state.Variables = joinReq.Variables
-		state.Wait = nil
+	// Arriving and the join's record of it are saved together.
+	e.state.apply(func(s *executionState) {
+		status := ExecutionStatusWaiting
+		if js := s.joinStates[stepName]; js != nil && slices.Contains(js.Late, snapshot.BranchID) {
+			status = ExecutionStatusCompleted // the join went on without it
+			// In a loop, the next branch of this name is not late.
+			s.setLateBranches(stepName, slices.DeleteFunc(slices.Clone(js.Late), func(id string) bool { return id == snapshot.BranchID }))
+		} else {
+			s.addBranchToJoin(stepName, snapshot.BranchID, joinReq.Config)
+		}
+		if state, ok := s.branchStates[snapshot.BranchID]; ok {
+			state.Status = status
+			state.CurrentStep = stepName // a resumed execution arrives here again
+			state.EndTime = snapshot.Timestamp
+			state.Variables = joinReq.Variables
+			state.Wait = nil
+		}
 	})
 	if err := e.checkAndResumeJoins(ctx); err != nil {
 		return err
@@ -1432,37 +1476,47 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 		return fmt.Errorf("failed to evaluate next steps for join %q: %w", step.Name, err)
 	}
 
-	for _, id := range arrived {
-		e.state.UpdateBranchState(id, func(state *BranchState) {
-			state.Status = ExecutionStatusCompleted
-			state.EndTime = time.Now()
-			if id == continuing {
-				state.Variables = variables
-			}
-		})
-	}
-	// Only a join with a Count can complete while a branch is on its way.
-	if late := e.lateBranches(step); len(late) > 0 {
-		e.state.SetLateBranches(step.Name, late)
-	} else {
-		e.state.RemoveJoinState(step.Name)
-	}
-
-	e.state.MarkStaleBranches(step, specs)
+	// The branches that go on are registered with the end of the ones that
+	// waited, so that a checkpoint has either the join or what follows it.
+	var (
+		newBranches []*branch
+		parent      string
+		fresh       bool
+	)
 	if len(specs) == 1 && specs[0].Name == "" {
 		// A single unnamed edge: the same branch goes on.
-		e.runBranches(ctx, "", e.createBranchWithVariables(continuing, specs[0].Step, variables))
-		return nil
-	}
-	newBranches := make([]*branch, 0, len(specs))
-	for _, spec := range specs {
-		branchID, err := e.state.GenerateBranchID(continuing, spec.Name)
-		if err != nil {
-			return fmt.Errorf("failed to generate branch ID for joined branch: %w", err)
+		newBranches = []*branch{e.createBranchWithVariables(continuing, specs[0].Step, variables)}
+	} else {
+		parent, fresh = continuing, true
+		for _, spec := range specs {
+			branchID := e.state.NewBranchID(continuing, spec.Name)
+			newBranches = append(newBranches, e.createBranchWithVariables(branchID, spec.Step, spec.Variables))
 		}
-		newBranches = append(newBranches, e.createBranchWithVariables(branchID, spec.Step, spec.Variables))
 	}
-	e.runBranches(ctx, continuing, newBranches...)
+	// Only a join with a Count can complete while a branch is on its way.
+	late := e.lateBranches(step)
+	err = e.registerBranches(parent, fresh, func(s *executionState) {
+		now := time.Now()
+		for _, id := range arrived {
+			if state, ok := s.branchStates[id]; ok {
+				state.Status = ExecutionStatusCompleted
+				state.EndTime = now
+				if id == continuing {
+					state.Variables = variables
+				}
+			}
+		}
+		if len(late) > 0 {
+			s.setLateBranches(step.Name, late)
+		} else {
+			s.removeJoinState(step.Name)
+		}
+		s.markStaleBranches(step, specs)
+	}, newBranches...)
+	if err != nil {
+		return fmt.Errorf("failed to generate branch ID for joined branch: %w", err)
+	}
+	e.launchBranches(ctx, newBranches...)
 	return nil
 }
 
