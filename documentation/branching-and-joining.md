@@ -141,6 +141,18 @@ variables. When several of them arrive, their variables are merged in the order
 of their branch ids, and a later one replaces an earlier one where they share
 a name.
 
+A branch belongs to a name only for the start of that name that began it. A
+loop that starts the name again begins a new branch, and the join of the next
+round waits for that one, not for the branch of an earlier round or for a
+sibling that has the same name in another round.
+
+A branch that waits at another join does not hold up this join when that join
+needs a branch that is here, or on its way here.
+
+A join without `Branches` takes the variables of every branch that arrived.
+Only the names listed in `Branches` are replaced by the variables of the
+branches they started. The branch that forked keeps its own data.
+
 ### Partial joins
 
 Set `Count` to join after a subset of branches complete:
@@ -159,6 +171,11 @@ Join: &workflow.JoinConfig{
 
 Variables from branches that haven't completed yet will not be available
 in the mappings.
+
+After the join completes, a branch that is still running is late. The branches
+that a late branch starts are late too. A late branch that arrives at the join
+ends there and does not run the steps after it. A join in a loop accepts
+the next round again.
 
 ## Each loops (fan-out over a collection)
 
@@ -271,3 +288,8 @@ conditions and makes the concurrency model straightforward.
 
 If you need data from parallel branches, you must join them. There is no
 way to read another branch's state directly.
+
+## Resuming
+
+A run resumes from its last checkpoint. If every branch in that checkpoint had
+completed, the run is finished and resuming does not run a step again.
