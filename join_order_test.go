@@ -36,3 +36,19 @@ func TestReachesInRoundFollowsEveryWayOutAndNotTheLoop(t *testing.T) {
 	require.False(t, wf.reachesInRound("b", "ja"))
 	require.False(t, wf.reachesInRound("back", "a"))
 }
+
+// A loop inside a branch is part of a round: a step in it leads back to the
+// step that starts the loop, and from there on.
+func TestReachesInRoundPassesAStepThatOnlyOneOfThemGoesThrough(t *testing.T) {
+	steps := []*Step{
+		{Name: "start", Activity: "w", Next: []*Edge{{Step: "a"}, {Step: "b"}}},
+		{Name: "a", Activity: "w", Next: []*Edge{{Step: "d"}}},
+		{Name: "b", Activity: "w", Next: []*Edge{{Step: "to"}}},
+		{Name: "d", Activity: "w", Next: []*Edge{{Step: "from"}, {Step: "to"}}},
+		{Name: "from", Activity: "w", Next: []*Edge{{Step: "d"}}},
+		{Name: "to", Activity: "w"},
+	}
+	wf, err := New(Options{Name: "order", Steps: steps})
+	require.NoError(t, err)
+	require.True(t, wf.reachesInRound("from", "to"))
+}
