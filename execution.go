@@ -1920,7 +1920,7 @@ func (e *Execution) stuckJoinError() error {
 			}
 		}
 		if len(elsewhere) > 0 {
-			return fmt.Errorf("join %q cannot complete: only %s arrived and no other branch is left; %s wait and cannot be told from branches that come here: name the branches of the join", step.Name, strings.Join(arrived, ", "), strings.Join(elsewhere, "; "))
+			return fmt.Errorf("join %q cannot complete: only %s arrived and no other branch is left; %s wait and cannot be told from branches that come here: name the branches of every one of these joins", step.Name, strings.Join(arrived, ", "), strings.Join(elsewhere, "; "))
 		}
 		return fmt.Errorf("join %q cannot complete: only %s arrived and no other branch is left", step.Name, strings.Join(arrived, ", "))
 	}

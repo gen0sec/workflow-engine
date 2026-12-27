@@ -166,11 +166,11 @@ at which a branch was forked. A checkpoint written before that was recorded
 loads, and the joins of its branches are ordered as above.
 
 **Known limit.** When an edge leads back into only one side of a fork, even one
-whose condition is never true, name the branches of the outer join (`Branches`).
-A join without them cannot always tell the branches of that side from the
-others. The run can then end with an error, or the outer join can complete too
-early, so that the steps after it run more than once. A named join takes its
-scope from the branches it names and does not have this limit.
+whose condition is never true, name the branches (`Branches`) of every join
+between that fork and the join that ends it, and of that join too. A join
+without them cannot always tell the branches of that side from the others. The
+run can then end with an error. When the outer join is the one without names, it
+can also complete too early, so that the steps after it run more than once.
 
 A join without `Branches` takes the variables of every branch that arrived.
 Only the names listed in `Branches` are replaced by the variables of the

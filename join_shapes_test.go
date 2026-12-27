@@ -403,9 +403,23 @@ func randomShape(seed int64) shapeSpec {
 		}
 		sp.outerNamed = named && g.rng.Intn(2) == 0
 	}
-	// An outer join without names is a known limit with an edge back into one
-	// side, see documentation/branching-and-joining.md.
+	// With an edge back into one side, every join has to name its branches, see
+	// the known limit in documentation/branching-and-joining.md.
 	if sp.outerNamed && g.rng.Intn(2) == 0 {
+		var nameAll func(n *shapeNode)
+		nameAll = func(n *shapeNode) {
+			for i := range n.groups {
+				gr := &n.groups[i]
+				gr.named = gr.named || gr.join
+				for _, k := range gr.kids {
+					if k.edge == "" {
+						k.edge = "e" + k.name
+					}
+					nameAll(k)
+				}
+			}
+		}
+		nameAll(root)
 		var names []string
 		var walk func(n *shapeNode)
 		walk = func(n *shapeNode) {

@@ -198,7 +198,7 @@ func TestAnEdgeBackIntoOneSideOfTheOuterJoin(t *testing.T) {
 								t.Fatalf("%s ran %d times before the error %v", name, n, res.Error)
 							}
 						}
-						if !strings.Contains(res.Error.Error(), "name the branches of the join") {
+						if !strings.Contains(res.Error.Error(), "name the branches of every one of these joins") {
 							t.Fatalf("the error does not say what to do: %v", res.Error)
 						}
 						return

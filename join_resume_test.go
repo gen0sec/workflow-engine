@@ -120,7 +120,7 @@ func TestResumeFromEveryCheckpointOfTheJoinShapes(t *testing.T) {
 			steps := append([]*Step{{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo(sh.first)}}}, sh.steps...)
 			rig := &crashRig{}
 			res := resumeRun(t, steps, rig, false)
-			if res.Status != ExecutionStatusCompleted && !strings.Contains(fmt.Sprint(res.Error), "name the branches of the join") {
+			if res.Status != ExecutionStatusCompleted && !strings.Contains(fmt.Sprint(res.Error), "name the branches of every one of these joins") {
 				t.Fatalf("first run: %s %v", res.Status, res.Error)
 			}
 			if res.Status == ExecutionStatusCompleted {
