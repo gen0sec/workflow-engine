@@ -211,3 +211,39 @@ func TestAnEdgeBackIntoOneSideOfTheOuterJoin(t *testing.T) {
 		}
 	}
 }
+
+// One side is repaired and passes the check again. An edge leads from behind the
+// outer join back to the check, so both joins lead to each other, and the outer
+// one must not take the repair for the other side.
+func TestTheOuterJoinWaitsForARepairWhenAnEdgeLeadsBackToTheCheck(t *testing.T) {
+	for _, named := range []bool{true, false} {
+		for seed := int64(1); seed <= 8; seed++ {
+			outer := &Step{Name: "outer", Join: &JoinConfig{}, Next: []*Edge{goTo("after")}}
+			if named {
+				outer.Join.Branches = []string{"a", "b"}
+			}
+			steps := []*Step{
+				outer,
+				fstep("sa", "side", goTo("check")), fstep("sb", "side", goTo("check")),
+				fstep("check", "", &Edge{Step: "fix", Condition: `state.side == "sa"`}, &Edge{Step: "outer", Condition: `state.side != "sa"`}),
+				fstep("fix", "", goTo("f1"), goTo("f2")), fstep("f1", "", goTo("inner")), fstep("f2", "", goTo("inner")),
+				{Name: "inner", Join: &JoinConfig{}, Next: []*Edge{goTo("fixed")}}, fstep("fixed", "side", goTo("check")),
+				fstep("after", "", &Edge{Step: "check", Condition: "false"}, goTo("end")), fstep("end", ""),
+			}
+			if seed > 1 {
+				rand.New(rand.NewSource(seed)).Shuffle(len(steps), func(i, j int) { steps[i], steps[j] = steps[j], steps[i] })
+			}
+			steps = slices.Insert(steps, 0, fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")))
+			res, counts, err := runShape(steps, func(n string) time.Duration {
+				if n == "f1" || n == "f2" {
+					return 20 * time.Millisecond
+				}
+				return 0
+			})
+			require.NoError(t, err)
+			if msg := wantRuns(res, counts, map[string]int{"fixed": 1, "after": 1, "end": 1}); msg != "" {
+				t.Errorf("named %v, seed %d: %s", named, seed, msg)
+			}
+		}
+	}
+}

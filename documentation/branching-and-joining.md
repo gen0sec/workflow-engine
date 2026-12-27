@@ -172,6 +172,11 @@ without them cannot always tell the branches of that side from the others. The
 run can then end with an error. When the outer join is the one without names, it
 can also complete too early, so that the steps after it run more than once.
 
+**Known limit.** When branches meet at a join, one of them goes on and the
+others end. A later join that names a branch that ended there does not wait for
+the one that went on. Give the edge after the first join a `BranchName`, and
+name that branch in the later join.
+
 A join without `Branches` takes the variables of every branch that arrived.
 Only the names listed in `Branches` are replaced by the variables of the
 branches they started. The branch that forked keeps its own data.
