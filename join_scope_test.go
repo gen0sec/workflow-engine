@@ -314,3 +314,38 @@ func TestArrivedBranchesAreOrderedByStartNotByText(t *testing.T) {
 	}
 	require.Equal(t, []string{"w-9", "w-10", "w-11"}, arrivedIn(step, states))
 }
+
+// Two inner joins of the same scope that each lead to an outer join complete
+// on their own, whatever the order of the steps.
+func TestInnerJoinsOfTheSameScopeDoNotDependOnTheOrderOfTheSteps(t *testing.T) {
+	for _, order := range [][]string{{"j1", "j2", "j3", "j4"}, {"j4", "j3", "j2", "j1"}, {"j2", "j1", "j4", "j3"}} {
+		t.Run(fmt.Sprint(order), func(t *testing.T) {
+			joins := map[string]*Step{
+				"j1": join("j1", JoinConfig{}, "j3"),
+				"j2": join("j2", JoinConfig{}, "j4"),
+				"j3": {Name: "j3", Join: &JoinConfig{}, Next: []*Edge{{Step: "j1", Condition: "false"}, {Step: "after"}}},
+				"j4": {Name: "j4", Join: &JoinConfig{}, Next: []*Edge{{Step: "j2", Condition: "false"}, {Step: "after"}}},
+			}
+			say := func(name, next string) *Step {
+				return &Step{Name: name, Activity: "say", Parameters: map[string]any{"text": name}, Next: []*Edge{{Step: next}}}
+			}
+			steps := []*Step{
+				fork("g1", "g2", "a"),
+				text("g1", "say", "j3"),
+				text("g2", "say", "j4"),
+				{Name: "a", Activity: "say", Parameters: map[string]any{"text": "a"}, Next: []*Edge{
+					{Step: "a1"}, {Step: "a2"}, {Step: "a3"}, {Step: "a4"},
+				}},
+				say("a1", "j1"), say("a2", "j1"), say("a3", "j2"), say("a4", "j2"),
+			}
+			for _, name := range order {
+				steps = append(steps, joins[name])
+			}
+			j := &joinRun{steps: append(steps, after())}
+			_, res := j.execute(t, nil, "")
+			noRunError(t, res)
+			require.Equal(t, ExecutionStatusCompleted, res.Status)
+			require.Equal(t, int32(2), j.after.Load())
+		})
+	}
+}
