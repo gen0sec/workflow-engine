@@ -1287,20 +1287,107 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 
 // checkAndResumeJoins completes every join that can now proceed. Completing
 // one ends branches, which can make another one ready.
+//
+// The order of the steps in the workflow decides nothing. A join that is
+// ready as it is goes first. Only when none is, a join is ready with the
+// branches that wait at a join outside of it left out (see blockedWaiters),
+// and the innermost such join goes first.
 func (e *Execution) checkAndResumeJoins(ctx context.Context) error {
-	for again := true; again; {
-		again = false
+	for {
+		var ready *Step
 		for _, step := range e.workflow.Steps() {
-			if step.Join == nil || !e.joinReady(step) {
-				continue
+			if step.Join != nil && e.joinReady(step, false) {
+				ready = step
+				break
 			}
-			if err := e.processJoinCompletion(ctx, step); err != nil {
-				return err
-			}
-			again = true
+		}
+		blocked := false
+		if ready == nil {
+			ready, blocked = e.innermostBlockedJoin(), true
+		}
+		if ready == nil {
+			return nil
+		}
+		if err := e.processJoinCompletion(ctx, ready, blocked); err != nil {
+			return err
 		}
 	}
-	return nil
+}
+
+// innermostBlockedJoin returns, among the joins that are ready once the
+// waiters outside of them are left out, the one whose scope started last. It
+// returns nil when none is ready or when the choice would be a guess: the
+// scopes of two ready joins are equal or unknown.
+func (e *Execution) innermostBlockedJoin() *Step {
+	states := e.state.GetBranchStates()
+	var (
+		best      *Step
+		bestStart int
+		tied      bool
+	)
+	for _, step := range e.workflow.Steps() {
+		if step.Join == nil || !e.joinReady(step, true) {
+			continue
+		}
+		start := scopeStart(arrivedIn(step, states), states)
+		switch {
+		case best == nil || start > bestStart:
+			best, bestStart, tied = step, start, false
+		case start == bestStart:
+			tied = true
+		}
+	}
+	if best == nil || bestStart == 0 || tied {
+		return nil
+	}
+	return best
+}
+
+// scopeStart returns the start number of the nearest branch that started all
+// of the branches that wait at a join, or 0 when that is not known. It works
+// on start numbers, which stay known when a name starts again and its earlier
+// start is gone from the states.
+func scopeStart(waiting []string, states map[string]*BranchState) int {
+	var common map[int]bool
+	for _, id := range waiting {
+		state := states[id]
+		if state == nil || state.Start == 0 {
+			return 0
+		}
+		starts := map[int]bool{}
+		for name, start := range state.Origins {
+			if name != id {
+				starts[start] = true
+			}
+		}
+		// The chain of parents ends where a state was replaced or is missing,
+		// but the start number of its last parent is still known.
+		for cur, depth := state, 0; cur.ParentStart != 0 && depth <= len(states); depth++ {
+			starts[cur.ParentStart] = true
+			parent := states[cur.ParentID]
+			if parent == nil || parent.Start != cur.ParentStart {
+				break
+			}
+			cur = parent
+		}
+		for _, other := range waiting {
+			delete(starts, states[other].Start)
+		}
+		if common == nil {
+			common = starts
+			continue
+		}
+		for start := range common {
+			if !starts[start] {
+				delete(common, start)
+			}
+		}
+	}
+	newest := 0
+	for start := range common {
+		newest = max(newest, start)
+	}
+	return newest
 }
 
 // processJoinRequest handles the arrival of a branch at a join
@@ -1360,9 +1447,9 @@ func arrivedIn(step *Step, states map[string]*BranchState) []string {
 
 // joinReady reports whether a join has all it waits for. A branch is there
 // when it arrived at the join or when it ended.
-func (e *Execution) joinReady(step *Step) bool {
+func (e *Execution) joinReady(step *Step, blocked bool) bool {
 	states := e.state.GetBranchStates()
-	view := e.newJoinView(step, states)
+	view := e.newJoinView(step, states, blocked)
 	arrived := view.arrived
 	if len(arrived) == 0 {
 		return false
@@ -1399,7 +1486,7 @@ func (e *Execution) joinReady(step *Step) bool {
 		return len(arrived) >= count || ended >= count
 	}
 
-	if len(e.comingBranches(step)) > 0 {
+	if len(e.comingBranches(step, blocked)) > 0 {
 		return false
 	}
 	if len(arrived) == 1 {
@@ -1457,7 +1544,7 @@ type joinView struct {
 	comingUnder map[string]bool
 }
 
-func (e *Execution) newJoinView(step *Step, states map[string]*BranchState) *joinView {
+func (e *Execution) newJoinView(step *Step, states map[string]*BranchState, useBlocked bool) *joinView {
 	v := &joinView{
 		step:         step,
 		states:       states,
@@ -1474,7 +1561,10 @@ func (e *Execution) newJoinView(step *Step, states map[string]*BranchState) *joi
 			v.arrivedUnder[ancestor] = append(v.arrivedUnder[ancestor], id)
 		}
 	}
-	blocked := e.blockedWaiters(step, states, v.arrived)
+	var blocked map[string]bool
+	if useBlocked {
+		blocked = e.blockedWaiters(step, states, v.arrived)
+	}
 	for id, state := range states {
 		switch state.Status {
 		case ExecutionStatusCompleted, ExecutionStatusFailed:
@@ -1533,10 +1623,13 @@ func (v *joinView) there(id string) bool {
 }
 
 // comingBranches returns the unfinished branches that can still arrive at a join.
-func (e *Execution) comingBranches(step *Step) []string {
+func (e *Execution) comingBranches(step *Step, useBlocked bool) []string {
 	var ids []string
 	states := e.state.GetBranchStates()
-	blocked := e.blockedWaiters(step, states, arrivedIn(step, states))
+	var blocked map[string]bool
+	if useBlocked {
+		blocked = e.blockedWaiters(step, states, arrivedIn(step, states))
+	}
 	for id, state := range states {
 		if blocked[id] {
 			continue
@@ -1560,6 +1653,11 @@ func (e *Execution) comingBranches(step *Step) []string {
 // blockedWaiters returns the branches that wait at another join which cannot
 // complete without a branch that is at this join or on its way to it. Such a
 // branch cannot move before this join does, so it is not coming to it.
+//
+// A waiter only counts as blocked when this join is the inner one: the branches
+// that wait here were started by a branch that started later than the one that
+// started the branches at the other join. Where that is equal or unknown the
+// waiter stays, and the run ends with an error that says what waits.
 func (e *Execution) blockedWaiters(step *Step, states map[string]*BranchState, arrived []string) map[string]bool {
 	var waiters []string
 	for id, state := range states {
@@ -1600,8 +1698,18 @@ func (e *Execution) blockedWaiters(step *Step, states map[string]*BranchState, a
 		here = append(here, member{state.CurrentStep, names})
 	}
 	blocked := map[string]bool{}
+	hereScope := scopeStart(arrived, states)
+	scopes := map[string]int{}
 	for _, id := range waiters {
 		other, _ := e.workflow.GetStep(states[id].CurrentStep)
+		scope, ok := scopes[other.Name]
+		if !ok {
+			scope = scopeStart(arrivedIn(other, states), states)
+			scopes[other.Name] = scope
+		}
+		if hereScope == 0 || scope == 0 || hereScope <= scope {
+			continue
+		}
 		for _, m := range here {
 			if !e.canReach(m.step, other.Name) {
 				continue
@@ -1675,10 +1783,10 @@ func (e *Execution) stuckJoinError() error {
 
 // processJoinCompletion merges the state of the joined branches into one of
 // the branches that arrived, which goes on after the join. The others end.
-func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error {
+func (e *Execution) processJoinCompletion(ctx context.Context, step *Step, blocked bool) error {
 	arrived := e.arrivedBranches(step)
 	continuing := arrived[0]
-	merged := e.mergeJoinedBranchState(step, arrived)
+	merged := e.mergeJoinedBranchState(step, arrived, blocked)
 	variables := copyMap(e.state.GetBranchStates()[continuing].Variables)
 	if variables == nil {
 		variables = map[string]any{}
@@ -1711,7 +1819,7 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 		}
 	}
 	// Only a join with a Count can complete while a branch is on its way.
-	late := e.lateBranches(step)
+	late := e.lateBranches(step, blocked)
 	err = e.registerBranches(startAfterJoin, parent, arrived, fresh, func(s *executionState) {
 		now := time.Now()
 		for _, id := range arrived {
@@ -1740,11 +1848,11 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 // lateBranches returns the branches that a completed join did not wait for:
 // the named ones and what they started, or without names all that can still
 // arrive.
-func (e *Execution) lateBranches(step *Step) []string {
+func (e *Execution) lateBranches(step *Step, blocked bool) []string {
 	if step.Join.Count == 0 {
 		return nil
 	}
-	coming := e.comingBranches(step)
+	coming := e.comingBranches(step, blocked)
 	if len(step.Join.Branches) == 0 {
 		return coming
 	}
@@ -1765,9 +1873,9 @@ func (e *Execution) lateBranches(step *Step) []string {
 
 // mergeJoinedBranchState stores the variables of each joined branch under its
 // mapped keys, or under the branch id when it has no mapping.
-func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[string]any {
+func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked bool) map[string]any {
 	states := e.state.GetBranchStates()
-	view := e.newJoinView(step, states)
+	view := e.newJoinView(step, states, blocked)
 	there := view.there
 	// source returns the variables that stand for id: its own, or when it did
 	// not arrive, those of the branches it started that did. With several, the
