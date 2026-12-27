@@ -549,6 +549,15 @@ func (e *Execution) resumeFromCheckpoint(ctx context.Context, priorExecutionID s
 		return err
 	}
 
+	// A run whose last join ended it is saved as running with every branch
+	// completed. Nothing is left to run.
+	if e.state.GetStatus() != ExecutionStatusFailed && e.allBranchesCompleted() {
+		e.state.SetStatus(ExecutionStatusCompleted)
+		if e.state.GetEndTime().IsZero() {
+			e.state.SetTiming(e.state.GetStartTime(), time.Now())
+		}
+	}
+
 	// Return early if already completed.
 	if e.state.GetStatus() == ExecutionStatusCompleted {
 		e.logger.Info("execution already completed from checkpoint")
@@ -562,6 +571,18 @@ func (e *Execution) resumeFromCheckpoint(ctx context.Context, priorExecutionID s
 		return err
 	}
 	return e.run(ctx)
+}
+
+// allBranchesCompleted reports whether there is at least one branch and all
+// of them ended without failing.
+func (e *Execution) allBranchesCompleted() bool {
+	states := e.state.GetBranchStates()
+	for _, b := range states {
+		if b.Status != ExecutionStatusCompleted {
+			return false
+		}
+	}
+	return len(states) > 0
 }
 
 func (e *Execution) buildResult(runErr error) (*ExecutionResult, error) {
