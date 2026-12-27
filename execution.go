@@ -885,7 +885,9 @@ func (e *Execution) runBranches(ctx context.Context, parentID string, branches .
 			activityHistoryStep string
 		)
 		if existing != nil {
-			parent = existing.ParentID
+			if parent == "" {
+				parent = existing.ParentID
+			}
 			stepOutputs = existing.StepOutputs
 			pendingWait = existing.Wait
 			priorStart = existing.StartTime
@@ -1249,6 +1251,9 @@ func (e *Execution) joinReady(step *Step) bool {
 func descendants(id string, states map[string]*BranchState) []string {
 	var ids []string
 	for other := range states {
+		if other == id {
+			continue
+		}
 		// The depth bound guards against a cycle in a damaged checkpoint.
 		for parent, depth := states[other].ParentID, 0; parent != "" && depth <= len(states); depth++ {
 			if parent == id {

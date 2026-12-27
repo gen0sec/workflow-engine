@@ -122,3 +122,33 @@ func TestACheckpointAfterAWaitTimedOutHasNoWait(t *testing.T) {
 		}
 	}
 }
+
+func TestARestartedBranchTakesTheParentThatStartedItNow(t *testing.T) {
+	for name, tc := range map[string]struct{ parent, want string }{
+		"started by another branch": {"b", "b"},
+		"resumed":                   {"", "a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := progressRig(t, &BranchState{Status: ExecutionStatusCompleted, CurrentStep: "n"}, "n")
+			step, _ := e.workflow.GetStep("n")
+			e.state.SetBranchState("x", &BranchState{ID: "x", ParentID: "a", Status: ExecutionStatusCompleted, StepOutputs: map[string]any{}})
+			e.runBranches(context.Background(), tc.parent, newBranch("x", step, e.branchOptions))
+			require.Equal(t, tc.want, e.state.GetBranchStates()["x"].ParentID)
+			select {
+			case <-e.branchSnapshots:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the branch did not run")
+			}
+		})
+	}
+}
+
+func TestDescendantsOfBranchesThatStartEachOther(t *testing.T) {
+	states := map[string]*BranchState{
+		"a": {ID: "a", ParentID: "b"},
+		"b": {ID: "b", ParentID: "a"},
+		"c": {ID: "c", ParentID: "b"},
+	}
+	require.Equal(t, []string{"b", "c"}, descendants("a", states))
+	require.Equal(t, []string{"a", "c"}, descendants("b", states))
+}
