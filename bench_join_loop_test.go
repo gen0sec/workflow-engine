@@ -3,8 +3,10 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // BenchmarkJoinLoop runs a loop whose every round forks two unnamed branches
@@ -46,6 +48,18 @@ func benchJoinLoop(b *testing.B, rounds int) {
 		res, err := exec.Execute(context.Background())
 		if err != nil || res.Status != ExecutionStatusCompleted {
 			b.Fatalf("run failed: %v %v", err, res)
+		}
+	}
+}
+
+// BenchmarkJoinNestedShape runs a large shape of nested forks and joins.
+func BenchmarkJoinNestedShape(b *testing.B) {
+	sp := randomShape(1516)
+	steps := sp.steps(rand.New(rand.NewSource(1516 * 7919)))
+	for i := 0; i < b.N; i++ {
+		res, _, err := runShape(steps, func(string) time.Duration { return 0 })
+		if err != nil || res.Status != ExecutionStatusCompleted {
+			b.Fatalf("status %v, error %v", res, err)
 		}
 	}
 }

@@ -14,6 +14,9 @@ type joinOrder struct {
 
 	mu    sync.Mutex
 	reach map[[2]string]bool
+
+	canMu  sync.Mutex
+	canHit map[[2]string]bool
 }
 
 // successors returns the steps that a step can lead to: every edge, catch

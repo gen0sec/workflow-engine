@@ -301,6 +301,29 @@ func (s *executionState) GetBranchStates() map[string]*BranchState {
 	return copyBranchStates(s.branchStates)
 }
 
+// GetBranchStatesForJoins returns a snapshot of the branches that has what a
+// join check reads and leaves out the variables and step outputs, which are
+// the bulk of a state. It holds no map of the live state.
+func (s *executionState) GetBranchStatesForJoins() map[string]*BranchState {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+
+	out := make(map[string]*BranchState, len(s.branchStates))
+	for id, b := range s.branchStates {
+		out[id] = &BranchState{
+			ID:          b.ID,
+			ParentID:    b.ParentID,
+			Start:       b.Start,
+			ParentStart: b.ParentStart,
+			Origins:     maps.Clone(b.Origins),
+			Status:      b.Status,
+			CurrentStep: b.CurrentStep,
+			Stale:       b.Stale,
+		}
+	}
+	return out
+}
+
 // UpdateBranchState applies an update function to a branch state
 func (s *executionState) UpdateBranchState(branchID string, updateFn func(*BranchState)) {
 	s.mutex.Lock()

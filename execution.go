@@ -1294,16 +1294,19 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 // and the innermost such join goes first.
 func (e *Execution) checkAndResumeJoins(ctx context.Context) error {
 	for {
+		// One read serves the whole pass; a completed join changes the states,
+		// so the next pass reads again.
+		states := e.state.GetBranchStatesForJoins()
 		var ready *Step
 		for _, step := range e.workflow.Steps() {
-			if step.Join != nil && e.joinReady(step, false) {
+			if step.Join != nil && e.joinReady(step, false, states) {
 				ready = step
 				break
 			}
 		}
 		blocked := false
 		if ready == nil {
-			ready, blocked = e.innermostBlockedJoin(), true
+			ready, blocked = e.innermostBlockedJoin(states), true
 		}
 		if ready == nil {
 			return nil
@@ -1317,9 +1320,9 @@ func (e *Execution) checkAndResumeJoins(ctx context.Context) error {
 // innermostBlockedJoin returns the first join that is ready once the waiters
 // that it blocks are left out (see blockedWaiters). Two joins cannot both be
 // ready that way unless neither has to wait for the other.
-func (e *Execution) innermostBlockedJoin() *Step {
+func (e *Execution) innermostBlockedJoin(states map[string]*BranchState) *Step {
 	for _, step := range e.workflow.Steps() {
-		if step.Join != nil && e.joinReady(step, true) {
+		if step.Join != nil && e.joinReady(step, true, states) {
 			return step
 		}
 	}
@@ -1430,8 +1433,17 @@ func arrivedIn(step *Step, states map[string]*BranchState) []string {
 
 // joinReady reports whether a join has all it waits for. A branch is there
 // when it arrived at the join or when it ended.
-func (e *Execution) joinReady(step *Step, blocked bool) bool {
-	states := e.state.GetBranchStates()
+func (e *Execution) joinReady(step *Step, blocked bool, states map[string]*BranchState) bool {
+	waiting := false
+	for _, b := range states {
+		if b.Status == ExecutionStatusWaiting && b.CurrentStep == step.Name {
+			waiting = true
+			break
+		}
+	}
+	if !waiting {
+		return false
+	}
 	view := e.newJoinView(step, states, blocked)
 	arrived := view.arrived
 	if len(arrived) == 0 {
@@ -1469,7 +1481,7 @@ func (e *Execution) joinReady(step *Step, blocked bool) bool {
 		return len(arrived) >= count || ended >= count
 	}
 
-	if len(e.comingBranches(step, blocked)) > 0 {
+	if len(e.comingBranches(step, blocked, states)) > 0 {
 		return false
 	}
 	if len(arrived) == 1 {
@@ -1606,9 +1618,8 @@ func (v *joinView) there(id string) bool {
 }
 
 // comingBranches returns the unfinished branches that can still arrive at a join.
-func (e *Execution) comingBranches(step *Step, useBlocked bool) []string {
+func (e *Execution) comingBranches(step *Step, useBlocked bool, states map[string]*BranchState) []string {
 	var ids []string
-	states := e.state.GetBranchStates()
 	var blocked map[string]bool
 	if useBlocked {
 		blocked = e.blockedWaiters(step, states, arrivedIn(step, states))
@@ -1724,6 +1735,25 @@ func (e *Execution) blockedWaiters(step *Step, states map[string]*BranchState, a
 
 // canReach reports whether a branch at step from can get to step to.
 func (e *Execution) canReach(from, to string) bool {
+	key := [2]string{from, to}
+	o := &e.workflow.order
+	o.canMu.Lock()
+	hit, ok := o.canHit[key]
+	o.canMu.Unlock()
+	if ok {
+		return hit
+	}
+	hit = e.canReachUncached(from, to)
+	o.canMu.Lock()
+	if o.canHit == nil {
+		o.canHit = map[[2]string]bool{}
+	}
+	o.canHit[key] = hit
+	o.canMu.Unlock()
+	return hit
+}
+
+func (e *Execution) canReachUncached(from, to string) bool {
 	seen := map[string]bool{}
 	next := []string{from}
 	for len(next) > 0 {
@@ -1839,12 +1869,12 @@ func (e *Execution) lateBranches(step *Step, blocked bool) []string {
 	if step.Join.Count == 0 {
 		return nil
 	}
-	coming := e.comingBranches(step, blocked)
+	states := e.state.GetBranchStatesForJoins()
+	coming := e.comingBranches(step, blocked, states)
 	if len(step.Join.Branches) == 0 {
 		return coming
 	}
 	// A branch that a named one started before the join went on is late too.
-	states := e.state.GetBranchStates()
 	return slices.DeleteFunc(coming, func(id string) bool {
 		if slices.Contains(step.Join.Branches, id) {
 			return false

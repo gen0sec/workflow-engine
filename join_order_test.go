@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"math/rand"
 	"testing"
 	"time"
 
@@ -51,4 +52,31 @@ func TestReachesInRoundPassesAStepThatOnlyOneOfThemGoesThrough(t *testing.T) {
 	wf, err := New(Options{Name: "order", Steps: steps})
 	require.NoError(t, err)
 	require.True(t, wf.reachesInRound("from", "to"))
+}
+
+// canReach is worked out once per pair; the answer must be the walk's.
+func TestCanReachRememberedEqualsTheWalk(t *testing.T) {
+	for seed := int64(0); seed < 200; seed++ {
+		sp := randomShape(seed)
+		steps := sp.steps(rand.New(rand.NewSource(seed * 7919)))
+		wf, err := New(Options{Name: "reach", Steps: steps})
+		require.NoError(t, err)
+		reg := NewActivityRegistry()
+		for _, name := range []string{"w", "one", "add"} {
+			reg.MustRegister(ActivityFunc(name, func(Context, map[string]any) (any, error) { return nil, nil }))
+		}
+		e, err := NewExecution(wf, reg, WithScriptCompiler(newTestCompiler()))
+		require.NoError(t, err)
+		names := []string{"missing"}
+		for _, st := range steps {
+			names = append(names, st.Name)
+		}
+		for pass := 0; pass < 2; pass++ {
+			for _, from := range names {
+				for _, to := range names {
+					require.Equal(t, e.canReachUncached(from, to), e.canReach(from, to), "seed %d: %s to %s", seed, from, to)
+				}
+			}
+		}
+	}
 }
