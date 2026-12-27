@@ -903,9 +903,23 @@ func outputBranch(out *Output, states map[string]*BranchState) (string, *BranchS
 // runBranches begins executing one or more new execution branches in goroutines.
 // It does not wait for the branches to complete.
 func (e *Execution) runBranches(ctx context.Context, branches ...*branch) {
-	_ = e.registerBranches("", false, nil, branches...)
+	_ = e.registerBranches(startResume, "", nil, false, nil, branches...)
 	e.launchBranches(ctx, branches...)
 }
+
+// startKind says why branches are registered. It decides what happens to the
+// late branches of the joins, and a parent that is empty does not say it.
+type startKind int
+
+const (
+	// startResume registers the branches of a run that starts again. They
+	// are what a checkpoint had, so nothing about them is late or new.
+	startResume startKind = iota
+	// startFork registers the branches that a branch starts when it ends a step.
+	startFork
+	// startAfterJoin registers the branches that go on after a join.
+	startAfterJoin
+)
 
 // registerBranches writes the states of all the branches in one step, with
 // what with changes before them, so that no checkpoint sees one without the
@@ -913,7 +927,10 @@ func (e *Execution) runBranches(ctx context.Context, branches ...*branch) {
 // recorded; a fresh one takes nothing over from a branch of the same id.
 // A fresh branch whose name a branch that has not completed holds is refused,
 // and none is registered.
-func (e *Execution) registerBranches(parentID string, fresh bool, with func(s *executionState), branches ...*branch) (err error) {
+//
+// joined holds the branches that arrived at the join that the branches go on
+// after (startAfterJoin only).
+func (e *Execution) registerBranches(kind startKind, parentID string, joined []string, fresh bool, with func(s *executionState), branches ...*branch) (err error) {
 	e.state.apply(func(s *executionState) {
 		if with != nil {
 			with(s)
@@ -935,21 +952,28 @@ func (e *Execution) registerBranches(parentID string, fresh bool, with func(s *e
 		for _, br := range branches {
 			s.registerBranch(parent, fresh, br)
 		}
-		e.carryLateness(s, parentID, branches)
+		switch kind {
+		case startFork:
+			e.carryLateness(s, []string{parentID}, branches)
+		case startAfterJoin:
+			e.carryLateness(s, joined, branches)
+		}
 	})
 	return err
 }
 
-// carryLateness keeps the late branches of the joins up to date when a branch
-// ends a step. The branches that a late branch starts are late too, while they
-// can reach the join. A branch of a late name that no late branch started
-// belongs to a new round. A late branch that ended without arriving is dropped.
-func (e *Execution) carryLateness(s *executionState, parentID string, branches []*branch) {
+// carryLateness keeps the late branches of the joins up to date when branches
+// start. The branches that start from a late branch are late too, while they
+// can reach the join. parents are the branches they start from: the one that
+// ended a step, or those that arrived at a join that is completing. A branch
+// of a late name that no late branch started belongs to a new round. A late
+// branch that ended without arriving is dropped.
+func (e *Execution) carryLateness(s *executionState, parents []string, branches []*branch) {
 	for name, js := range s.joinStates {
 		if len(js.Late) == 0 {
 			continue
 		}
-		parentLate := slices.Contains(js.Late, parentID)
+		parentLate := slices.ContainsFunc(parents, func(id string) bool { return slices.Contains(js.Late, id) })
 		late := slices.Clone(js.Late)
 		for _, br := range branches {
 			late = slices.DeleteFunc(late, func(id string) bool { return id == br.ID() })
@@ -1212,7 +1236,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 
 	// Store step output and update status
 	step, hasStep := e.workflow.GetStep(snapshot.StepName)
-	err := e.registerBranches(snapshot.BranchID, true, func(s *executionState) {
+	err := e.registerBranches(startFork, snapshot.BranchID, nil, true, func(s *executionState) {
 		if state, ok := s.branchStates[snapshot.BranchID]; ok {
 			recordSnapshot(state, snapshot)
 		}
@@ -1693,7 +1717,7 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 	}
 	// Only a join with a Count can complete while a branch is on its way.
 	late := e.lateBranches(step)
-	err = e.registerBranches(parent, fresh, func(s *executionState) {
+	err = e.registerBranches(startAfterJoin, parent, arrived, fresh, func(s *executionState) {
 		now := time.Now()
 		for _, id := range arrived {
 			if state, ok := s.branchStates[id]; ok {
