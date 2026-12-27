@@ -19,7 +19,8 @@ func (c *forksCheckpointer) SaveCheckpoint(_ context.Context, cp *Checkpoint) er
 	return nil
 }
 
-// A saved run must not grow with the number of rounds it has done.
+// With named branches, a saved run must not grow with the rounds it has done.
+// Unnamed ones each keep a state of their own, so there it still does.
 func TestTheForkStepsDoNotPileUpInALoop(t *testing.T) {
 	most := map[int]int{}
 	for _, rounds := range []int{5, 60} {

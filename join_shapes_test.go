@@ -645,3 +645,76 @@ func TestRandomCountJoinThatNamesSomeOfTheBranches(t *testing.T) {
 		})
 	}
 }
+
+// repairShape: every branch passes a check, and some are sent to a repair of
+// their own, which forks and joins, and then to the check again.
+func repairShape(seed int64) (steps []*Step, want map[string]int, delay func(string) time.Duration) {
+	rng := rand.New(rand.NewSource(seed))
+	k, rounds := 2+rng.Intn(2), 1+rng.Intn(3)
+	named := rng.Intn(2) == 0
+	fork, check := fstep("start", ""), fstep("check", "")
+	outer := &Step{Name: "outer", Join: &JoinConfig{}, Next: []*Edge{{Step: "after"}}}
+	want = map[string]int{"start": rounds, "check": 0, "after": rounds, "end": 1}
+	when := func(step, side string) *Edge {
+		return &Edge{Step: step, Condition: fmt.Sprintf("state.side == %q", side)}
+	}
+	for i := 0; i < k; i++ {
+		first, tail := fmt.Sprintf("s%d", i), fmt.Sprintf("t%d", i)
+		edge := &Edge{Step: first}
+		if named {
+			edge.BranchName = first
+			outer.Join.Branches = append(outer.Join.Branches, first)
+		}
+		fork.Next = append(fork.Next, edge)
+		steps = append(steps, fstep(first, "side", goTo("check")))
+		want[first] = rounds
+		want["check"] += rounds
+		if i > 1 && rng.Intn(2) == 0 { // this one passes the check at once
+			check.Next = append(check.Next, when("outer", first))
+			continue
+		}
+		fix, inner := fmt.Sprintf("fix%d", i), &Step{Name: fmt.Sprintf("in%d", i), Join: &JoinConfig{}, Next: []*Edge{{Step: tail}}}
+		fixStep := fstep(fix, "")
+		innerNamed := rng.Intn(3) == 0
+		for j := 0; j < 2; j++ {
+			part := fmt.Sprintf("p%d-%d", i, j)
+			e := &Edge{Step: part}
+			if innerNamed {
+				e.BranchName = part
+				inner.Join.Branches = append(inner.Join.Branches, part)
+			}
+			fixStep.Next = append(fixStep.Next, e)
+			steps = append(steps, fstep(part, "", goTo(inner.Name)))
+			want[part] = rounds
+		}
+		steps = append(steps, fixStep, inner, fstep(tail, "side", goTo("check")))
+		check.Next = append(check.Next, when(fix, first), when("outer", tail))
+		want[fix], want[tail] = rounds, rounds
+		want["check"] += rounds
+	}
+	steps = append(steps, fork, check, outer, fstep("after", "", goTo("count")),
+		&Step{Name: "count", Activity: "add", Parameters: map[string]any{"n": "${state.round}"}, Store: "round", Next: []*Edge{
+			{Step: "start", Condition: fmt.Sprintf("state.round < %d", rounds+1)},
+			{Step: "end", Condition: fmt.Sprintf("state.round >= %d", rounds+1)},
+		}}, fstep("end", ""))
+	rng.Shuffle(len(steps), func(i, j int) { steps[i], steps[j] = steps[j], steps[i] })
+	steps = slices.Insert(steps, 0, &Step{Name: "init", Activity: "one", Store: "round", Next: []*Edge{{Step: "start"}}})
+	delays := map[string]time.Duration{}
+	for _, s := range steps {
+		delays[s.Name] = []time.Duration{0, 0, 2, 6, 20}[rng.Intn(5)] * time.Millisecond
+	}
+	return steps, want, func(n string) time.Duration { return delays[n] }
+}
+
+func TestRandomRepairsBehindASharedCheck(t *testing.T) {
+	for seed := int64(1); seed <= 60; seed++ {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			steps, want, delay := repairShape(seed)
+			res, counts, err := runShape(steps, delay)
+			require.NoError(t, err)
+			if msg := wantRuns(res, counts, want); msg != "" {
+				t.Fatal(msg)
+			}
+		})
+	}
+}

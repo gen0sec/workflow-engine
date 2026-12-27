@@ -1782,13 +1782,16 @@ func (e *Execution) blockedWaiters(step *Step, states map[string]*BranchState, a
 			}
 			otherIDs := e.scopeBranches(other, arrivedIn(other, states), states)
 			scope := scopeStart(otherIDs, states)
-			if hereScope == 0 || scope == 0 || hereScope <= scope {
-				continue
-			}
+			common := scopeStart(append(slices.Clone(hereIDs), otherIDs...), states)
 			// This join is the inner one only when its branches lie inside the
-			// scope of the other. Branches of two sides that merely differ in
-			// age say nothing, and the waiter stays.
-			if scopeStart(append(slices.Clone(hereIDs), otherIDs...), states) != scope {
+			// scope of the other. Where neither lies inside the other, they
+			// belong to two sides of one fork: then a step that both sides pass
+			// does not make one wait for the other.
+			if hereScope == 0 || scope == 0 || hereScope <= scope || common != scope {
+				inside := hereScope != 0 && scope > hereScope && common == hereScope
+				if !inside && !e.workflow.reachesInRound(other.Name, step.Name) && !e.workflow.reachesInRound(step.Name, other.Name) {
+					blocked[id] = true
+				}
 				continue
 			}
 		}
