@@ -983,6 +983,16 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		return nil
 	}
 
+	// A move to another step with no step finished: record where the
+	// branch is, and the variables it has there.
+	if snapshot.Advance {
+		e.state.UpdateBranchState(snapshot.BranchID, func(state *BranchState) {
+			state.CurrentStep = snapshot.NextStep
+			state.Variables = snapshot.Variables
+		})
+		return nil
+	}
+
 	// Store step output and update status
 	e.state.UpdateBranchState(snapshot.BranchID, func(state *BranchState) {
 		state.StepOutputs[snapshot.StepName] = snapshot.StepOutput
@@ -999,9 +1009,11 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		state.ActivityHistory = nil
 		state.ActivityHistoryStep = ""
 
-		// Update branch variables from the active branch (if it still exists)
-		if activeBranch, exists := e.getActiveBranch(snapshot.BranchID); exists {
-			state.Variables = activeBranch.Variables()
+		// The next step comes with the variables the branch had when it
+		// moved there, so the two never come from different moments.
+		state.Variables = snapshot.Variables
+		if snapshot.NextStep != "" {
+			state.CurrentStep = snapshot.NextStep
 		}
 	})
 
@@ -1467,7 +1479,7 @@ func (e *Execution) resetFailedBranches() error {
 			branchState.CurrentStep = currentStep.Name
 
 			// Recreate the execution branch
-			e.addActiveBranch(branchID, e.createBranch(branchID, currentStep))
+			e.addActiveBranch(branchID, e.createBranchWithVariables(branchID, currentStep, branchState.Variables))
 
 			e.logger.Info("reset failed branch for resumption",
 				"branch_id", branchID,
@@ -1531,6 +1543,25 @@ func (e *Execution) createBranchWithVariables(id string, step *Step, variables m
 		opts.InitialPauseReason = ps.PauseReason
 	}
 	return newBranch(id, step, opts)
+}
+
+// recordBranchProgress writes the step a branch is in, the variables it had
+// when it entered it, and the outputs of the steps before it into the
+// branch's state. It runs on the branch's own goroutine, which is the only
+// one that touches those fields of the branch.
+func (e *Execution) recordBranchProgress(branchID string) {
+	p, ok := e.getActiveBranch(branchID)
+	if !ok || p.progressStep == "" {
+		return
+	}
+	outputs := copyMap(p.stepOutputs)
+	e.state.UpdateBranchState(branchID, func(state *BranchState) {
+		state.CurrentStep = p.progressStep
+		state.Variables = p.progressVars
+		for name, output := range outputs {
+			state.StepOutputs[name] = output
+		}
+	})
 }
 
 // executeActivity implements simple activity execution with logging and checkpointing
@@ -1651,7 +1682,10 @@ func (e *Execution) executeActivity(ctx context.Context, stepName, branchID stri
 		return nil, logErr
 	}
 
-	// Checkpoint after activity execution
+	// Checkpoint after activity execution. The branch's own record is
+	// brought up to the step it is in, with the variables it had when it
+	// began that step: a resume then repeats this activity, never skips it.
+	e.recordBranchProgress(branchID)
 	if checkpointErr := e.saveCheckpoint(ctx); checkpointErr != nil {
 		e.logger.Error("failed to save checkpoint", "error", checkpointErr)
 		return nil, checkpointErr

@@ -75,11 +75,17 @@ type branchSpec struct {
 
 // branchSnapshot represents a snapshot of branch state for communication
 type branchSnapshot struct {
-	BranchID     string
-	Status       ExecutionStatus
-	StepName     string
-	StepOutput   any
-	NewBranches  []branchSpec
+	BranchID    string
+	Status      ExecutionStatus
+	StepName    string
+	StepOutput  any
+	NewBranches []branchSpec
+	// NextStep is the step the branch runs next and Variables a copy of its
+	// variables at that moment. A snapshot with Advance set carries only
+	// these two: the branch moved to another step without finishing one.
+	NextStep     string
+	Variables    map[string]any
+	Advance      bool
 	Error        error
 	Timestamp    time.Time
 	StartTime    time.Time
@@ -114,9 +120,16 @@ type branch struct {
 	currentStep *Step
 	status      ExecutionStatus
 	stepOutputs map[string]any
-	startTime   time.Time
-	endTime     time.Time
-	state       *BranchLocalState
+
+	// progressStep and progressVars are the branch's next step and a copy
+	// of its variables taken at the moment it moved there. Only the branch
+	// goroutine touches them. A checkpoint written mid-step uses the pair,
+	// so a resume never sees a step with the variables of a later one.
+	progressStep string
+	progressVars map[string]any
+	startTime    time.Time
+	endTime      time.Time
+	state        *BranchLocalState
 
 	// Pause coordination
 	pauseMu     sync.Mutex
@@ -217,10 +230,33 @@ func (p *branch) Variables() map[string]any {
 	return copyMap(p.state.variables)
 }
 
+// markProgress records the current step with a copy of the variables.
+func (p *branch) markProgress() map[string]any {
+	p.progressStep = p.currentStep.Name
+	p.progressVars = p.Variables()
+	return p.progressVars
+}
+
+// advance reports a move to another step that finished no step: a catch
+// handler, a wait_signal timeout route or a pause step.
+func (p *branch) advance() {
+	vars := p.markProgress()
+	p.updates <- branchSnapshot{
+		BranchID:  p.id,
+		Status:    p.status,
+		NextStep:  p.currentStep.Name,
+		Variables: vars,
+		Advance:   true,
+		StartTime: p.startTime,
+		Timestamp: time.Now(),
+	}
+}
+
 // Run executes the branch until completion or error
 func (p *branch) Run(ctx context.Context) error {
 	p.status = ExecutionStatusRunning
 	p.startTime = time.Now()
+	p.markProgress()
 
 	for {
 		// Check for context cancellation
@@ -328,6 +364,7 @@ func (p *branch) Run(ctx context.Context) error {
 		if result == catchErrorSentinel {
 			// Catch handler was executed, current step has been updated
 			// Continue with the new step without storing output or handling branching
+			p.advance()
 			continue
 		}
 
@@ -336,6 +373,7 @@ func (p *branch) Run(ctx context.Context) error {
 		// step. Continue the loop so the top-of-loop pause check
 		// emits the Paused snapshot.
 		if result == pauseStepSentinel {
+			p.advance()
 			continue
 		}
 
@@ -378,12 +416,20 @@ func (p *branch) Run(ctx context.Context) error {
 			pathsToCreate = newBranchSpecs
 		}
 
+		nextStep := ""
+		if !isDone {
+			nextStep = newBranchSpecs[0].Step.Name
+		}
+		vars := p.Variables()
+
 		p.updates <- branchSnapshot{
 			BranchID:    p.id,
 			Status:      p.status,
 			StepName:    currentStep.Name,
 			StepOutput:  result,
 			NewBranches: pathsToCreate,
+			NextStep:    nextStep,
+			Variables:   vars,
 			StartTime:   p.startTime,
 			EndTime:     p.endTime,
 			Timestamp:   time.Now(),
@@ -395,6 +441,8 @@ func (p *branch) Run(ctx context.Context) error {
 
 		// Continue with the single branch (only if it's unnamed)
 		p.currentStep = newBranchSpecs[0].Step
+		p.progressStep = p.currentStep.Name
+		p.progressVars = vars
 	}
 }
 
