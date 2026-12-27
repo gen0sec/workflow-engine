@@ -37,6 +37,7 @@ type shapeSpec struct {
 	root       *shapeNode // its name is "start"
 	outerNamed bool
 	rounds     int
+	backTo     string // an edge from "after" to this step, which is never taken
 }
 
 func (n *shapeNode) leaf() bool { return len(n.groups) == 0 }
@@ -67,7 +68,7 @@ func (sp shapeSpec) describe() string {
 		}
 		return n.name + n.edgeMark() + "{" + strings.Join(gs, " ") + "}"
 	}
-	return fmt.Sprintf("rounds=%d outerNamed=%v %s", sp.rounds, sp.outerNamed, out(sp.root))
+	return fmt.Sprintf("rounds=%d outerNamed=%v backTo=%q %s", sp.rounds, sp.outerNamed, sp.backTo, out(sp.root))
 }
 
 func (n *shapeNode) edgeMark() string {
@@ -130,7 +131,7 @@ func (sp shapeSpec) steps(rng *rand.Rand) []*Step {
 	}
 	steps = append(steps,
 		outer,
-		&Step{Name: "after", Activity: "w", Parameters: map[string]any{"text": "after"}, Next: []*Edge{{Step: "count"}}},
+		&Step{Name: "after", Activity: "w", Parameters: map[string]any{"text": "after"}, Next: sp.afterEdges()},
 		&Step{Name: "count", Activity: "add", Parameters: map[string]any{"n": "${state.round}"}, Store: "round", Next: []*Edge{
 			{Step: "start", Condition: fmt.Sprintf("state.round < %d", sp.rounds+1)},
 			{Step: "end", Condition: fmt.Sprintf("state.round >= %d", sp.rounds+1)},
@@ -145,6 +146,14 @@ func (sp shapeSpec) steps(rng *rand.Rand) []*Step {
 	// The workflow starts at the first step.
 	steps = slices.Insert(steps, 0, &Step{Name: "init", Activity: "one", Store: "round", Next: []*Edge{{Step: "start"}}})
 	return steps
+}
+
+func (sp shapeSpec) afterEdges() []*Edge {
+	edges := []*Edge{{Step: "count"}}
+	if sp.backTo != "" {
+		edges = append(edges, &Edge{Step: sp.backTo, Condition: "false"})
+	}
+	return edges
 }
 
 // run runs the workflow once and returns how often each "w" step ran.
@@ -193,6 +202,17 @@ func runShapeOutputs(steps []*Step, outputs []*Output, delay func(string) time.D
 // each round, and the last step runs once.
 func (sp shapeSpec) check(steps []*Step, res *ExecutionResult, counts map[string]int) string {
 	if res.Error != nil || res.Status != ExecutionStatusCompleted {
+		// With an edge back into the shape, a join that has no names cannot tell
+		// the branches of a side from those of the next round. It may end the
+		// run with an error that says so, but it must not run a step twice.
+		if sp.backTo != "" && res.Error != nil && strings.Contains(res.Error.Error(), "name the branches of the join") {
+			for name, n := range counts {
+				if n > sp.rounds {
+					return fmt.Sprintf("%s ran %d times before the run ended, at most %d (counts %v)", name, n, sp.rounds, counts)
+				}
+			}
+			return ""
+		}
 		return fmt.Sprintf("status %s, error %v, counts %v", res.Status, res.Error, counts)
 	}
 	for _, s := range steps {
@@ -394,6 +414,22 @@ func randomShape(seed int64) shapeSpec {
 		}
 		sp.outerNamed = named && g.rng.Intn(2) == 0
 	}
+	if g.rng.Intn(4) == 0 {
+		var names []string
+		var walk func(n *shapeNode)
+		walk = func(n *shapeNode) {
+			for _, gr := range n.groups {
+				for _, k := range gr.kids {
+					names = append(names, k.name)
+					walk(k)
+				}
+			}
+		}
+		walk(root)
+		if len(names) > 0 {
+			sp.backTo = names[g.rng.Intn(len(names))]
+		}
+	}
 	return sp
 }
 
@@ -508,5 +544,99 @@ func TestALateBranchThatMeetsTheNextRoundDoesNotStopIt(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Random branches that all go through one shared step before they meet. The
+// shared step runs once for each branch, and each round goes on once.
+func TestRandomBranchesThroughASharedStep(t *testing.T) {
+	for seed := int64(1); seed <= 40; seed++ {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			rng := rand.New(rand.NewSource(seed))
+			k := 2 + rng.Intn(3)
+			rounds := 1 + rng.Intn(3)
+			named := rng.Intn(2) == 0
+			var steps []*Step
+			fork := fstep("start", "")
+			join := &Step{Name: "j", Join: &JoinConfig{}, Next: []*Edge{{Step: "after"}}}
+			want := map[string]int{"start": rounds, "sh": k * rounds, "after": rounds, "end": 1}
+			for i := 0; i < k; i++ {
+				first := fmt.Sprintf("b%d", i)
+				edge := &Edge{Step: first}
+				if named {
+					edge.BranchName = first
+					join.Join.Branches = append(join.Join.Branches, first)
+				}
+				fork.Next = append(fork.Next, edge)
+				steps = append(steps, fstep(first, "", goTo("sh")))
+				want[first] = rounds
+			}
+			steps = append(steps, fork, join, fstep("sh", "", goTo("j")), fstep("after", "", goTo("count")),
+				&Step{Name: "count", Activity: "add", Parameters: map[string]any{"n": "${state.round}"}, Store: "round", Next: []*Edge{
+					{Step: "start", Condition: fmt.Sprintf("state.round < %d", rounds+1)},
+					{Step: "end", Condition: fmt.Sprintf("state.round >= %d", rounds+1)},
+				}}, fstep("end", ""))
+			rng.Shuffle(len(steps), func(i, j int) { steps[i], steps[j] = steps[j], steps[i] })
+			steps = slices.Insert(steps, 0, &Step{Name: "init", Activity: "one", Store: "round", Next: []*Edge{{Step: "start"}}})
+			slow := fmt.Sprintf("b%d", rng.Intn(k))
+			res, counts, err := runShape(steps, func(n string) time.Duration {
+				if n == slow {
+					return 30 * time.Millisecond
+				}
+				return time.Millisecond
+			})
+			require.NoError(t, err)
+			if msg := wantRuns(res, counts, want); msg != "" {
+				t.Fatal(msg)
+			}
+		})
+	}
+}
+
+// A join with a Count that names only some of the branches. The others go
+// their own way. Each round goes on once, whichever named branch is first.
+func TestRandomCountJoinThatNamesSomeOfTheBranches(t *testing.T) {
+	for seed := int64(1); seed <= 40; seed++ {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			rng := rand.New(rand.NewSource(seed))
+			named := 2 + rng.Intn(2)
+			others := 1 + rng.Intn(2)
+			// A branch name cannot be used again while its branch still runs, and
+			// a branch the join did not wait for may still run in the next round.
+			rounds := 1
+			fork := fstep("start", "")
+			join := &Step{Name: "j", Join: &JoinConfig{Count: 1}, Next: []*Edge{{Step: "after"}}}
+			want := map[string]int{"start": rounds, "after": rounds, "end": 1}
+			var steps []*Step
+			for i := 0; i < named+others; i++ {
+				first := fmt.Sprintf("b%d", i)
+				fork.Next = append(fork.Next, &Edge{Step: first, BranchName: first})
+				want[first] = rounds
+				if i < named {
+					join.Join.Branches = append(join.Join.Branches, first)
+					steps = append(steps, fstep(first, "", goTo("j")))
+				} else {
+					steps = append(steps, fstep(first, ""))
+				}
+			}
+			steps = append(steps, fork, join, fstep("after", "", goTo("count")),
+				&Step{Name: "count", Activity: "add", Parameters: map[string]any{"n": "${state.round}"}, Store: "round", Next: []*Edge{
+					{Step: "start", Condition: fmt.Sprintf("state.round < %d", rounds+1)},
+					{Step: "end", Condition: fmt.Sprintf("state.round >= %d", rounds+1)},
+				}}, fstep("end", ""))
+			rng.Shuffle(len(steps), func(i, j int) { steps[i], steps[j] = steps[j], steps[i] })
+			steps = slices.Insert(steps, 0, &Step{Name: "init", Activity: "one", Store: "round", Next: []*Edge{{Step: "start"}}})
+			slow := fmt.Sprintf("b%d", rng.Intn(named+others))
+			res, counts, err := runShape(steps, func(n string) time.Duration {
+				if n == slow {
+					return 30 * time.Millisecond
+				}
+				return time.Millisecond
+			})
+			require.NoError(t, err)
+			if msg := wantRuns(res, counts, want); msg != "" {
+				t.Fatal(msg)
+			}
+		})
 	}
 }

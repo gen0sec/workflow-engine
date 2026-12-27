@@ -160,6 +160,17 @@ sibling forks, do not wait for each other. Only where each leads to the other,
 as in a loop, do the start numbers of the branches decide, and where those tie
 or are not known the run ends with an error that names what waits.
 
+A step that comes before two joins does not make them wait for each other, as
+long as it lies on the way of the branches of both. The engine records the step
+at which a branch was forked. A checkpoint written before that was recorded
+loads, and the joins of its branches are ordered as above.
+
+When a loop leads back into only one side of a fork, a join without `Branches`
+cannot tell the branches that come from that side from the others. The run then
+ends with an error that names the join and the branches that wait. Name the
+branches of the outer join (`Branches`) to avoid this: a named join takes its
+scope from the branches it names.
+
 A join without `Branches` takes the variables of every branch that arrived.
 Only the names listed in `Branches` are replaced by the variables of the
 branches they started. The branch that forked keeps its own data.
@@ -191,6 +202,9 @@ the next round again.
 A branch that a named branch started before the join went on is late as well.
 A late branch stays late when the run resumes from a checkpoint, and when it
 arrives at an inner join, the branch that goes on from there is late too.
+A branch that arrives at a join clears the lateness only if the join could count
+it: a join with `Branches` that does not name the branch, or one of the branches
+it came from, does not count it, and the late branch is the one that goes on.
 
 ## Each loops (fan-out over a collection)
 
