@@ -942,7 +942,14 @@ func (e *Execution) registerBranches(kind startKind, parentID, at string, joined
 		// changes one, so the fields that are read stay as they are.
 		var parent *BranchState
 		if p := s.branchStates[parentID]; p != nil {
-			parent = &BranchState{ID: p.ID, Start: p.Start, Origins: p.Origins, Forks: p.Forks}
+			parent = &BranchState{ID: p.ID, Start: p.Start, Origins: p.Origins, Forks: maps.Clone(p.Forks)}
+			// commonForkSteps asks only for the starts that ancestorStarts
+			// finds. The others would pile up, one for each round of a loop.
+			known := ancestorStarts(p, s.branchStates)
+			for _, start := range p.Origins {
+				known[start] = true
+			}
+			maps.DeleteFunc(parent.Forks, func(start int, _ string) bool { return !known[start] })
 		}
 		// Registering can replace the state of a parent that a branch of the
 		// same name takes over, so what a join can count is read first.
@@ -1387,22 +1394,7 @@ func scopeStart(waiting []string, states map[string]*BranchState) int {
 		if state == nil || state.Start == 0 {
 			return 0
 		}
-		starts := map[int]bool{}
-		for name, start := range state.Origins {
-			if name != id {
-				starts[start] = true
-			}
-		}
-		// The chain of parents ends where a state was replaced or is missing,
-		// but the start number of its last parent is still known.
-		for cur, depth := state, 0; cur.ParentStart != 0 && depth <= len(states); depth++ {
-			starts[cur.ParentStart] = true
-			parent := states[cur.ParentID]
-			if parent == nil || parent.Start != cur.ParentStart {
-				break
-			}
-			cur = parent
-		}
+		starts := ancestorStarts(state, states)
 		for _, other := range waiting {
 			delete(starts, states[other].Start)
 		}
@@ -1421,6 +1413,27 @@ func scopeStart(waiting []string, states map[string]*BranchState) int {
 		newest = max(newest, start)
 	}
 	return newest
+}
+
+// ancestorStarts returns the start numbers of the branches that led to state.
+func ancestorStarts(state *BranchState, states map[string]*BranchState) map[int]bool {
+	starts := map[int]bool{}
+	for name, start := range state.Origins {
+		if name != state.ID {
+			starts[start] = true
+		}
+	}
+	// The chain of parents ends where a state was replaced or is missing, but
+	// the start number of its last parent is still known.
+	for cur, depth := state, 0; cur.ParentStart != 0 && depth <= len(states); depth++ {
+		starts[cur.ParentStart] = true
+		parent := states[cur.ParentID]
+		if parent == nil || parent.Start != cur.ParentStart {
+			break
+		}
+		cur = parent
+	}
+	return starts
 }
 
 // processJoinRequest handles the arrival of a branch at a join
@@ -1812,10 +1825,10 @@ func (e *Execution) scopeBranches(step *Step, arrived []string, states map[strin
 	return named
 }
 
-// commonForkSteps returns the steps at which the nearest branch that started all the
-// branches started the ones that lead to them, or nil when that is not known:
-// the branches have no common ancestor, or a checkpoint from before the
-// steps were recorded holds them.
+// commonForkSteps returns the steps at which the nearest common ancestor of the
+// branches started the ones that lead to them. It is nil when that is not
+// known: they have no common ancestor, or they come from a checkpoint without
+// the steps.
 func commonForkSteps(ids []string, states map[string]*BranchState) []string {
 	nearest := scopeStart(ids, states)
 	if nearest == 0 {

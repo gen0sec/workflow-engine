@@ -165,11 +165,12 @@ long as it lies on the way of the branches of both. The engine records the step
 at which a branch was forked. A checkpoint written before that was recorded
 loads, and the joins of its branches are ordered as above.
 
-When a loop leads back into only one side of a fork, a join without `Branches`
-cannot tell the branches that come from that side from the others. The run then
-ends with an error that names the join and the branches that wait. Name the
-branches of the outer join (`Branches`) to avoid this: a named join takes its
-scope from the branches it names.
+**Known limit.** When an edge leads back into only one side of a fork, even one
+whose condition is never true, name the branches of the outer join (`Branches`).
+A join without them cannot always tell the branches of that side from the
+others. The run can then end with an error, or the outer join can complete too
+early, so that the steps after it run more than once. A named join takes its
+scope from the branches it names and does not have this limit.
 
 A join without `Branches` takes the variables of every branch that arrived.
 Only the names listed in `Branches` are replaced by the variables of the

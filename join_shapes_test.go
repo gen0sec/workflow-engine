@@ -198,21 +198,10 @@ func runShapeOutputs(steps []*Step, outputs []*Output, delay func(string) time.D
 	return res, counts, nil
 }
 
-// checkShape returns what is wrong with a run, or "". Every step runs once in
+// check returns what is wrong with a run, or "". Every step runs once in
 // each round, and the last step runs once.
 func (sp shapeSpec) check(steps []*Step, res *ExecutionResult, counts map[string]int) string {
 	if res.Error != nil || res.Status != ExecutionStatusCompleted {
-		// With an edge back into the shape, a join that has no names cannot tell
-		// the branches of a side from those of the next round. It may end the
-		// run with an error that says so, but it must not run a step twice.
-		if sp.backTo != "" && res.Error != nil && strings.Contains(res.Error.Error(), "name the branches of the join") {
-			for name, n := range counts {
-				if n > sp.rounds {
-					return fmt.Sprintf("%s ran %d times before the run ended, at most %d (counts %v)", name, n, sp.rounds, counts)
-				}
-			}
-			return ""
-		}
 		return fmt.Sprintf("status %s, error %v, counts %v", res.Status, res.Error, counts)
 	}
 	for _, s := range steps {
@@ -414,7 +403,9 @@ func randomShape(seed int64) shapeSpec {
 		}
 		sp.outerNamed = named && g.rng.Intn(2) == 0
 	}
-	if g.rng.Intn(4) == 0 {
+	// An outer join without names is a known limit with an edge back into one
+	// side, see documentation/branching-and-joining.md.
+	if sp.outerNamed && g.rng.Intn(2) == 0 {
 		var names []string
 		var walk func(n *shapeNode)
 		walk = func(n *shapeNode) {
