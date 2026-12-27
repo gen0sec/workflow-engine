@@ -135,6 +135,12 @@ BranchMappings: map[string]string{
 The left side is `branchName.variableName` (source). The right side is the
 variable name in the joining branch (destination).
 
+A named branch may end by starting other branches that go on to the join. Then
+the join waits for all of them, and the named branch is represented by their
+variables. When several of them arrive, their variables are merged in the order
+of their branch ids, and a later one replaces an earlier one where they share
+a name.
+
 ### Partial joins
 
 Set `Count` to join after a subset of branches complete:

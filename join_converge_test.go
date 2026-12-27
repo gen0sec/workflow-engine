@@ -397,3 +397,32 @@ func TestABranchStateWithoutAParentLoads(t *testing.T) {
 	require.Contains(t, string(data), `"parent_id":"main"`)
 	require.NotContains(t, func() string { b, _ := json.Marshal(&old); return string(b) }(), "parent_id")
 }
+
+func TestANamedJoinWaitsForAllBranchesAStartedBranchStarted(t *testing.T) {
+	for name, cfg := range map[string]JoinConfig{
+		"named":           {Branches: []string{"left", "right"}},
+		"named and count": {Branches: []string{"left", "right"}, Count: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			j := &joinRun{steps: []*Step{
+				fork("left", "right"),
+				{Name: "left", Activity: "say", Parameters: map[string]any{"text": "left"}, Next: []*Edge{
+					{Step: "x1", BranchName: "x1"}, {Step: "x2", BranchName: "x2"},
+				}},
+				{Name: "x1", Activity: "slow", Parameters: map[string]any{"text": "one"}, Store: "one", Next: []*Edge{{Step: "merge"}}},
+				{Name: "x2", Activity: "say", Parameters: map[string]any{"text": "two"}, Store: "two", Next: []*Edge{{Step: "merge"}}},
+				text("right", "say", "merge"),
+				join("merge", cfg, "after"),
+				after(),
+			}}
+			_, res := j.execute(t, nil, "")
+			require.Equal(t, ExecutionStatusCompleted, res.Status)
+			require.Equal(t, int32(1), j.after.Load())
+			left, ok := j.state["left"].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, "one", fmt.Sprint(left["one"]))
+			require.Equal(t, "two", fmt.Sprint(left["two"]))
+			require.Equal(t, "right", fmt.Sprint(said(t, j.state, "right")))
+		})
+	}
+}

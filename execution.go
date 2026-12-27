@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -1293,25 +1294,48 @@ func (e *Execution) finishedForJoin(step *Step, id string, states map[string]*Br
 	return true
 }
 
-// arrivedFor returns the branch that stands for a named one at a join: the
-// branch itself when it arrived, else the first branch it started that did,
-// else "".
-func arrivedFor(id string, states map[string]*BranchState, arrived []string) string {
+// stillComing reports whether a branch started by the branch can still arrive
+// at the join: it is unfinished, did not arrive and can reach it.
+func (e *Execution) stillComing(step *Step, id string, states map[string]*BranchState, arrived []string) bool {
+	for _, other := range descendants(id, states) {
+		if slices.Contains(arrived, other) {
+			continue
+		}
+		switch states[other].Status {
+		case ExecutionStatusCompleted, ExecutionStatusFailed:
+			continue
+		}
+		if e.canReach(states[other].CurrentStep, step.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// arrivedFor returns the branches that stand for a named one at a join: the
+// branch itself when it arrived, then the branches it started that did, in
+// the order of their ids.
+func arrivedFor(id string, states map[string]*BranchState, arrived []string) []string {
+	var ids []string
 	if slices.Contains(arrived, id) {
-		return id
+		ids = append(ids, id)
 	}
 	for _, other := range descendants(id, states) {
 		if slices.Contains(arrived, other) {
-			return other
+			ids = append(ids, other)
 		}
 	}
-	return ""
+	return ids
 }
 
-// thereAtJoin reports whether a named branch is there: it arrived, a branch
-// it started arrived, or it ended and nothing it started can still arrive.
+// thereAtJoin reports whether a named branch is there. It is when it or a
+// branch it started arrived, or when it ended, and no branch it started can
+// still arrive.
 func (e *Execution) thereAtJoin(step *Step, id string, states map[string]*BranchState, arrived []string) bool {
-	return arrivedFor(id, states, arrived) != "" || e.finishedForJoin(step, id, states, arrived)
+	if len(arrivedFor(id, states, arrived)) > 0 {
+		return !e.stillComing(step, id, states, arrived)
+	}
+	return e.finishedForJoin(step, id, states, arrived)
 }
 
 // comingBranches returns the unfinished branches that can still arrive at a join.
@@ -1460,12 +1484,24 @@ func (e *Execution) lateBranches(step *Step) []string {
 func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[string]any {
 	states := e.state.GetBranchStates()
 	there := func(id string) bool { return e.thereAtJoin(step, id, states, arrived) }
-	// source is the branch whose variables stand for id.
-	source := func(id string) *BranchState {
-		if from := arrivedFor(id, states, arrived); from != "" {
-			return states[from]
+	// source returns the variables that stand for id: its own, or when it did
+	// not arrive, those of the branches it started that did. With several, the
+	// variables of the branch itself come first, then those of the branches it
+	// started in the order of their ids. A later one replaces an earlier one
+	// where they share a name.
+	source := func(id string) map[string]any {
+		from := arrivedFor(id, states, arrived)
+		if len(from) == 0 {
+			return states[id].Variables
 		}
-		return states[id]
+		if len(from) == 1 {
+			return states[from[0]].Variables
+		}
+		vars := make(map[string]any)
+		for _, f := range from {
+			maps.Copy(vars, states[f].Variables)
+		}
+		return vars
 	}
 
 	joined := step.Join.Branches
@@ -1488,14 +1524,14 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[str
 		}
 		mapped[branchID] = true
 		if variableName == "" {
-			setNestedField(merged, destination, copyMap(source(branchID).Variables))
-		} else if value, exists := getNestedField(source(branchID).Variables, variableName); exists {
+			setNestedField(merged, destination, copyMap(source(branchID)))
+		} else if value, exists := getNestedField(source(branchID), variableName); exists {
 			setNestedField(merged, destination, value)
 		}
 	}
 	for _, branchID := range joined {
 		if there(branchID) && !mapped[branchID] {
-			setNestedField(merged, branchID, copyMap(source(branchID).Variables))
+			setNestedField(merged, branchID, copyMap(source(branchID)))
 		}
 	}
 	return merged
