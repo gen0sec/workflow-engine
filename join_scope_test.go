@@ -281,6 +281,30 @@ func TestLoadingACheckpointGivesEveryBranchAStartNumber(t *testing.T) {
 	})
 }
 
+// A checkpoint from before the start numbers still says who forked whom. The
+// parent gets the lower number, and the children know it and their origins.
+func TestLoadingACheckpointKeepsTheParentsOfItsBranches(t *testing.T) {
+	s := newExecutionState("e", "w", nil)
+	s.FromCheckpoint(&Checkpoint{BranchStates: map[string]*BranchState{
+		"main": {ID: "main"},
+		"a":    {ID: "a", ParentID: "main"},
+		"a1":   {ID: "a1", ParentID: "a"},
+		"b":    {ID: "b", ParentID: "main"},
+	}})
+	got := s.GetBranchStates()
+	for _, id := range []string{"main", "a", "a1", "b"} {
+		require.True(t, got[id].Start > 0, id)
+	}
+	require.True(t, got["main"].Start < got["a"].Start)
+	require.True(t, got["a"].Start < got["a1"].Start)
+	require.Equal(t, got["main"].Start, got["a"].ParentStart)
+	require.Equal(t, got["a"].Start, got["a1"].ParentStart)
+	require.Equal(t, got["a"].Start, got["a1"].Origins["a"])
+	require.Equal(t, got["main"].Start, got["a1"].Origins["main"])
+	require.Equal(t, got["main"].Start, got["b"].Origins["main"])
+	require.Equal(t, 0, got["main"].ParentStart)
+}
+
 // The branch that goes on is the first to have started, also past nine.
 func TestArrivedBranchesAreOrderedByStartNotByText(t *testing.T) {
 	step := &Step{Name: "j", Join: &JoinConfig{}}

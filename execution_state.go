@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -566,18 +567,49 @@ func (s *executionState) FromCheckpoint(checkpoint *Checkpoint) {
 	s.pathCounter = checkpoint.BranchCounter
 	s.startCounter = checkpoint.StartCounter
 	// A checkpoint from before the start numbers has branches without one.
-	// They get one in a fixed order, so that the forks after the load know
-	// their parent. Children that existed already stay unknown.
+	// They get one in a fixed order, a parent before its children, so that the
+	// forks after the load know their parent. The children learn their parent
+	// and their origins from the ids that the checkpoint holds.
 	var unnumbered []string
+	depth := map[string]int{}
 	for id, b := range s.branchStates {
-		if b.Start == 0 {
-			unnumbered = append(unnumbered, id)
+		if b.Start != 0 {
+			continue
+		}
+		unnumbered = append(unnumbered, id)
+		seen := map[string]bool{id: true}
+		for p := b.ParentID; p != "" && !seen[p] && s.branchStates[p] != nil; p = s.branchStates[p].ParentID {
+			seen[p] = true
+			depth[id]++
 		}
 	}
-	slices.Sort(unnumbered)
+	slices.SortFunc(unnumbered, func(a, b string) int {
+		return cmp.Or(cmp.Compare(depth[a], depth[b]), cmp.Compare(a, b))
+	})
 	for _, id := range unnumbered {
 		s.startCounter++
 		s.branchStates[id].Start = s.startCounter
+	}
+	for _, id := range unnumbered {
+		b := s.branchStates[id]
+		seen := map[string]bool{id: true}
+		for p := b.ParentID; p != "" && !seen[p]; {
+			seen[p] = true
+			parent := s.branchStates[p]
+			if parent == nil {
+				break
+			}
+			if b.ParentStart == 0 {
+				b.ParentStart = parent.Start
+			}
+			if b.Origins == nil {
+				b.Origins = map[string]int{}
+			}
+			if _, ok := b.Origins[p]; !ok {
+				b.Origins[p] = parent.Start
+			}
+			p = parent.ParentID
+		}
 	}
 	s.startTime = checkpoint.StartTime
 	s.endTime = checkpoint.EndTime
