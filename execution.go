@@ -1240,6 +1240,9 @@ func (e *Execution) canReach(from, to string) bool {
 		for _, handler := range step.Catch {
 			next = append(next, handler.Next)
 		}
+		if step.WaitSignal != nil && step.WaitSignal.OnTimeout != "" {
+			next = append(next, step.WaitSignal.OnTimeout)
+		}
 	}
 	return false
 }

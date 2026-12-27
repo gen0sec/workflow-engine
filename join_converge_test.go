@@ -312,3 +312,21 @@ func TestAJoinWaitsForABranchThatIsAboutToArrive(t *testing.T) {
 		}
 	}
 }
+
+func TestAWaitThatRoutesToTheJoinOnTimeoutCanReachIt(t *testing.T) {
+	wf, err := New(Options{Name: "reach", Steps: []*Step{
+		{Name: "start", Activity: "say", Next: []*Edge{{Step: "wait"}}},
+		{Name: "wait", WaitSignal: &WaitSignalConfig{Topic: "t", Timeout: time.Hour, OnTimeout: "merge"}},
+		join("merge", JoinConfig{}, "after"),
+		after(),
+	}})
+	require.NoError(t, err)
+	reg := NewActivityRegistry()
+	for _, name := range []string{"say", "after"} {
+		reg.MustRegister(ActivityFunc(name, func(Context, map[string]any) (any, error) { return nil, nil }))
+	}
+	exec, err := NewExecution(wf, reg)
+	require.NoError(t, err)
+	require.True(t, exec.canReach("wait", "merge"))
+	require.False(t, exec.canReach("after", "merge"))
+}
