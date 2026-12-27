@@ -80,3 +80,21 @@ func TestAnOutputListRejectsAnEmptyBranchName(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, errors.Is(err, ErrEmptyOutputBranch))
 }
+
+func TestAnOutputTakesTheLaterListedBranchWhenTheyEndTogether(t *testing.T) {
+	end := time.Now()
+	states := map[string]*BranchState{
+		"a": {ID: "a", EndTime: end},
+		"b": {ID: "b", EndTime: end},
+	}
+	name, state := outputBranch(&Output{Branches: []string{"a", "b"}}, states)
+	require.Equal(t, "b", name)
+	require.Equal(t, "b", state.ID)
+	name, _ = outputBranch(&Output{Branches: []string{"b", "a"}}, states)
+	require.Equal(t, "a", name)
+
+	// A branch that ended earlier loses, whatever its place in the list.
+	states["b"].EndTime = end.Add(-time.Second)
+	name, _ = outputBranch(&Output{Branches: []string{"a", "b"}}, states)
+	require.Equal(t, "a", name)
+}
