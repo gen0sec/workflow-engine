@@ -436,6 +436,10 @@ func TestRandomShapesRunEveryStepOncePerRound(t *testing.T) {
 				if msg != "" {
 					mu.Lock()
 					failed++
+					if failed > 5 {
+						first, _, _ := strings.Cut(msg, ",")
+						t.Logf("seed %d: %.80s", seed, first)
+					}
 					if failed <= 5 {
 						t.Errorf("seed %d: %s\norder [%s]\n%s\ndelays %v", seed, msg, stepNames(steps), sp.describe(), delays)
 					}
