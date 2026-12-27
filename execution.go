@@ -1152,7 +1152,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 	for _, spec := range snapshot.NewBranches {
 		branchID := e.state.NewBranchID(snapshot.BranchID, spec.Name)
 		// Use the specific variables from the branch spec (copied from parent branch)
-		newBranches = append(newBranches, e.createBranchWithVariables(branchID, spec.Step, spec.Variables))
+		newBranches = append(newBranches, e.createFreshBranch(branchID, spec.Step, spec.Variables))
 	}
 
 	// Store step output and update status
@@ -1562,7 +1562,7 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 		parent, fresh = continuing, true
 		for _, spec := range specs {
 			branchID := e.state.NewBranchID(continuing, spec.Name)
-			newBranches = append(newBranches, e.createBranchWithVariables(branchID, spec.Step, spec.Variables))
+			newBranches = append(newBranches, e.createFreshBranch(branchID, spec.Step, spec.Variables))
 		}
 	}
 	// Only a join with a Count can complete while a branch is on its way.
@@ -1810,13 +1810,23 @@ func (e *Execution) createBranch(id string, step *Step) *branch {
 
 // createBranchWithVariables creates a new branch with specific variables (used for branching)
 func (e *Execution) createBranchWithVariables(id string, step *Step, variables map[string]any) *branch {
+	return e.newBranchWith(id, step, variables, true)
+}
+
+// createFreshBranch creates a branch that starts now. An earlier branch of the
+// same name left its wait and pause in the state, and they are not this one's.
+func (e *Execution) createFreshBranch(id string, step *Step, variables map[string]any) *branch {
+	return e.newBranchWith(id, step, variables, false)
+}
+
+func (e *Execution) newBranchWith(id string, step *Step, variables map[string]any, inherit bool) *branch {
 	opts := e.branchOptions
 	opts.Variables = variables              // Use provided variables instead of initial state
 	opts.UpdatesChannel = e.branchSnapshots // Set the updates channel for this branch
 	opts.ExecutionID = e.state.ID()
 	// Carry the branch's pending wait state forward so declarative
 	// WaitSignal steps can reuse the original deadline on replay.
-	if ps, ok := e.state.GetBranchStates()[id]; ok && ps != nil {
+	if ps, ok := e.state.GetBranchStates()[id]; inherit && ok && ps != nil {
 		if ps.Wait != nil {
 			waitCopy := *ps.Wait
 			opts.InitialWait = &waitCopy
