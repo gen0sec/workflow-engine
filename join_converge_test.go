@@ -330,3 +330,26 @@ func TestAWaitThatRoutesToTheJoinOnTimeoutCanReachIt(t *testing.T) {
 	require.True(t, exec.canReach("wait", "merge"))
 	require.False(t, exec.canReach("after", "merge"))
 }
+
+func TestAJoinGoesOnWhenAnotherBranchParksAwayFromIt(t *testing.T) {
+	for name, nap := range map[string]*Step{
+		"sleep": {Name: "nap", Sleep: &SleepConfig{Duration: time.Hour}, Next: []*Edge{{Step: "tail"}}},
+		"pause": {Name: "nap", Pause: &PauseConfig{Reason: "hold"}, Next: []*Edge{{Step: "tail"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			j := &joinRun{steps: []*Step{
+				fork("a", "b", "c"),
+				text("a", "say", "merge"),
+				text("b", "say", "merge"),
+				{Name: "c", Activity: "slow", Parameters: map[string]any{"text": "c"}, Next: []*Edge{{Step: "merge", Condition: "false"}, {Step: "nap"}}},
+				nap,
+				{Name: "tail", Activity: "say"},
+				join("merge", JoinConfig{}, "after"),
+				after(),
+			}}
+			_, res := j.execute(t, nil, "")
+			require.True(t, res.Status == ExecutionStatusSuspended || res.Status == ExecutionStatusPaused, "status %s", res.Status)
+			require.Equal(t, int32(1), j.after.Load())
+		})
+	}
+}

@@ -952,6 +952,10 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		// Hard-suspend: remove from active branches so the run loop exits
 		// once no running branches remain.
 		e.removeActiveBranch(snapshot.BranchID)
+		// A join may have waited for this branch to move on.
+		if err := e.checkAndResumeJoins(ctx); err != nil {
+			return err
+		}
 		// Checkpoint the parked state synchronously so resume can find it.
 		if err := e.saveCheckpoint(ctx); err != nil {
 			e.logger.Error("failed to save wait checkpoint", "error", err)
@@ -976,6 +980,9 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			}
 		})
 		e.removeActiveBranch(snapshot.BranchID)
+		if err := e.checkAndResumeJoins(ctx); err != nil {
+			return err
+		}
 		if err := e.saveCheckpoint(ctx); err != nil {
 			e.logger.Error("failed to save pause checkpoint", "error", err)
 			return err
