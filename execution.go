@@ -1332,6 +1332,7 @@ func arrivedIn(step *Step, states map[string]*BranchState) []string {
 	slices.SortFunc(ids, func(a, b string) int {
 		return cmp.Or(
 			cmp.Compare(slices.Index(step.Join.Branches, a), slices.Index(step.Join.Branches, b)),
+			cmp.Compare(states[a].Start, states[b].Start),
 			cmp.Compare(a, b),
 		)
 	})
@@ -1468,7 +1469,9 @@ func (e *Execution) newJoinView(step *Step, states map[string]*BranchState) *joi
 		}
 	}
 	for _, ids := range v.arrivedUnder {
-		slices.Sort(ids)
+		slices.SortFunc(ids, func(a, b string) int {
+			return cmp.Or(cmp.Compare(states[a].Start, states[b].Start), cmp.Compare(a, b))
+		})
 	}
 	return v
 }

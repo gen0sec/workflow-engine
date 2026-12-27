@@ -565,6 +565,20 @@ func (s *executionState) FromCheckpoint(checkpoint *Checkpoint) {
 
 	s.pathCounter = checkpoint.BranchCounter
 	s.startCounter = checkpoint.StartCounter
+	// A checkpoint from before the start numbers has branches without one.
+	// They get one in a fixed order, so that the forks after the load know
+	// their parent. Children that existed already stay unknown.
+	var unnumbered []string
+	for id, b := range s.branchStates {
+		if b.Start == 0 {
+			unnumbered = append(unnumbered, id)
+		}
+	}
+	slices.Sort(unnumbered)
+	for _, id := range unnumbered {
+		s.startCounter++
+		s.branchStates[id].Start = s.startCounter
+	}
 	s.startTime = checkpoint.StartTime
 	s.endTime = checkpoint.EndTime
 	s.err = checkpoint.Error
