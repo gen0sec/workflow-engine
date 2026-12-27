@@ -305,13 +305,26 @@ func TestTheOrderOfTheStepsChangesNoResult(t *testing.T) {
 							counts[k] += v
 						}
 						checkShuffleResult(t, where, sh, rres, counts)
-						// The step that was running at the crash may run again.
+						// A step that was running at the crash may run again, and so
+						// may the step a branch ran between the state that a
+						// checkpoint holds and the moment it was saved.
+						running := 0
+						for _, b := range loadedCheckpoint(t, cps[i]).BranchStates {
+							if b.Status == ExecutionStatusRunning {
+								running++
+							}
+						}
+						allowed := max(2, running)
 						excess := 0
 						for k, want := range sh.counts {
 							excess += counts[k] - want
 						}
-						if excess > 2 {
-							t.Fatalf("%s: %d repeated runs: %v", where, excess, counts)
+						if excess > allowed {
+							states := map[string]string{}
+							for id, b := range loadedCheckpoint(t, cps[i]).BranchStates {
+								states[id] = fmt.Sprint(b.Status, "@", b.CurrentStep)
+							}
+							t.Fatalf("%s: %d repeated runs, %d branches running at the crash: %v\n%v", where, excess, allowed, counts, states)
 						}
 						if loadedCheckpoint(t, cps[i]).Status == ExecutionStatusCompleted {
 							continue
