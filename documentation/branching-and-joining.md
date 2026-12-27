@@ -239,6 +239,17 @@ This workflow:
 5. The `Finalize` step combines the results.
 6. The workflow output is extracted from branch `final`.
 
+An output can name several branches with `Branches` when the value may sit
+in any of them, for example after a conditional fork:
+
+```go
+{Name: "result", Variable: "final_result", Branches: []string{"fast", "slow"}}
+```
+
+Of the listed branches that exist, the one that finished last is used. On a
+tie, the later one in the list wins. `Branch`, if also set, is one more
+candidate. The output fails if none of the branches exists.
+
 ## State isolation
 
 After branching, each branch has its own copy of all state variables.

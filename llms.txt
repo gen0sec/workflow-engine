@@ -111,7 +111,10 @@ consumers that prefer YAML, TOML, etc. wire that themselves. See
 Default is nil.
 
 `Output` fields: Name, Variable (state variable to extract), Branch
-(which branch to extract from, defaults to "main"), Description.
+(which branch to extract from, defaults to "main"), Branches (optional list
+of candidate branches: of those that exist, the one that finished last is
+used, and on a tie the later one in the list; Branch counts as one more
+candidate), Description.
 
 ## Steps
 

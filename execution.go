@@ -817,13 +817,8 @@ func (e *Execution) extractWorkflowOutputs() error {
 			variableName = outputName
 		}
 
-		targetBranch := outputDef.Branch
-		if targetBranch == "" {
-			targetBranch = "main"
-		}
-
-		branchState, found := branchStates[targetBranch]
-		if !found {
+		targetBranch, branchState := outputBranch(outputDef, branchStates)
+		if branchState == nil {
 			return fmt.Errorf("output branch %q not found for output %q", targetBranch, outputName)
 		}
 
@@ -834,6 +829,36 @@ func (e *Execution) extractWorkflowOutputs() error {
 		}
 	}
 	return nil
+}
+
+// outputBranch picks the branch an output is read from: of the candidates
+// that exist, the one that finished last, and on a tie the later one. When
+// none exists it returns the first candidate's name and a nil state.
+func outputBranch(out *Output, states map[string]*BranchState) (string, *BranchState) {
+	candidates := slices.Clone(out.Branches)
+	if out.Branch != "" {
+		candidates = append(candidates, out.Branch)
+	}
+	if len(candidates) == 0 {
+		candidates = []string{"main"}
+	}
+	var (
+		name string
+		best *BranchState
+	)
+	for _, id := range candidates {
+		state := states[id]
+		if state == nil {
+			continue
+		}
+		if best == nil || !state.EndTime.Before(best.EndTime) {
+			name, best = id, state
+		}
+	}
+	if best == nil {
+		return candidates[0], nil
+	}
+	return name, best
 }
 
 // runBranches begins executing one or more new execution branches in goroutines.

@@ -24,8 +24,12 @@ type Output struct {
 	Variable string `json:"variable" yaml:"variable"`
 	// Branch names the execution branch to extract the output value from.
 	// Defaults to "main" when empty.
-	Branch      string `json:"branch,omitempty" yaml:"branch,omitempty"`
-	Description string `json:"description,omitempty" yaml:"description,omitempty"`
+	Branch string `json:"branch,omitempty" yaml:"branch,omitempty"`
+	// Branches lists branches that may hold the value. Of those that exist,
+	// the one that finished last is used; on a tie, the later one in the
+	// list. Branch, when set, is one more candidate.
+	Branches    []string `json:"branches,omitempty" yaml:"branches,omitempty"`
+	Description string   `json:"description,omitempty" yaml:"description,omitempty"`
 }
 
 // Options are used to configure a workflow.

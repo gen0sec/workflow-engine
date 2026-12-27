@@ -443,6 +443,13 @@ func (w *Workflow) validateBinding(reg *ActivityRegistry, compiler script.Compil
 		}
 	}
 	for _, out := range w.outputs {
+		for _, id := range out.Branches {
+			if id == "" {
+				add("",
+					fmt.Sprintf("output %q lists an empty branch name", out.Name),
+					ErrEmptyOutputBranch)
+			}
+		}
 		if hasStatePrefix(out.Variable) {
 			add("",
 				fmt.Sprintf("output %q variable %q must be a bare variable name", out.Name, out.Variable),

@@ -79,6 +79,9 @@ var (
 	// Output.Variable) is given with a leading "state." prefix. Store
 	// fields must be bare variable names.
 	ErrInvalidStorePath = errors.New("workflow: store field must be a bare variable name")
+	// ErrEmptyOutputBranch is reported when an Output.Branches entry is
+	// an empty string.
+	ErrEmptyOutputBranch = errors.New("workflow: empty output branch name")
 	// ErrEmptyGroupID is reported when an Options.Groups entry has no id.
 	ErrEmptyGroupID = errors.New("workflow: empty group id")
 	// ErrDuplicateGroupID is reported when two groups share an id.
