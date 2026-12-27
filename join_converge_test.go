@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -352,4 +353,47 @@ func TestAJoinGoesOnWhenAnotherBranchParksAwayFromIt(t *testing.T) {
 			require.Equal(t, int32(1), j.after.Load())
 		})
 	}
+}
+
+func TestANamedJoinWaitsForTheBranchesAFinishedBranchStarted(t *testing.T) {
+	for name, cfg := range map[string]JoinConfig{
+		"named":           {Branches: []string{"left", "right"}},
+		"named and count": {Branches: []string{"left", "right"}, Count: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			left := &Step{Name: "left", Activity: "say", Parameters: map[string]any{"text": "left"}, Next: []*Edge{
+				{Step: "x", BranchName: "x"}, {Step: "y", BranchName: "y"},
+			}}
+			j := &joinRun{steps: []*Step{
+				fork("left", "right"),
+				left,
+				{Name: "x", Activity: "slow", Parameters: map[string]any{"text": "x"}, Next: []*Edge{{Step: "inner"}}},
+				{Name: "y", Activity: "say", Parameters: map[string]any{"text": "y"}, Next: []*Edge{{Step: "inner"}}},
+				join("inner", JoinConfig{Branches: []string{"x", "y"}}, "x2"),
+				{Name: "x2", Activity: "slow", Parameters: map[string]any{"text": "x2"}, Store: "said", Next: []*Edge{{Step: "merge"}}},
+				text("right", "slow", "merge"),
+				join("merge", cfg, "after"),
+				after(),
+			}}
+			_, res := j.execute(t, nil, "")
+			require.Equal(t, ExecutionStatusCompleted, res.Status)
+			require.Equal(t, int32(1), j.after.Load())
+			require.Equal(t, "x2", fmt.Sprint(said(t, j.state, "left")))
+			require.Equal(t, "right", fmt.Sprint(said(t, j.state, "right")))
+		})
+	}
+}
+
+func TestABranchStateWithoutAParentLoads(t *testing.T) {
+	var old BranchState
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"main","status":"running","current_step":"a"}`), &old))
+	require.Equal(t, "", old.ParentID)
+	require.Empty(t, descendants("main", map[string]*BranchState{"main": &old}))
+
+	child := &BranchState{ID: "x", ParentID: "main"}
+	require.Equal(t, "main", child.Copy().ParentID)
+	data, err := json.Marshal(child)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"parent_id":"main"`)
+	require.NotContains(t, func() string { b, _ := json.Marshal(&old); return string(b) }(), "parent_id")
 }

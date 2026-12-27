@@ -682,13 +682,13 @@ func (e *Execution) run(ctx context.Context) error {
 	if e.activeBranchCount() == 0 {
 		// Starting fresh - create initial branch
 		startStep := e.workflow.Start()
-		e.runBranches(ctx, e.createBranch("main", startStep))
+		e.runBranches(ctx, "", e.createBranch("main", startStep))
 	} else {
 		// Resuming from checkpoint - restart active branches
 		resumingBranches := e.activeBranchesSnapshot()
 		e.logger.Info("resuming execution from checkpoint", "active_paths", len(resumingBranches))
 		for _, branch := range resumingBranches {
-			e.runBranches(ctx, branch)
+			e.runBranches(ctx, "", branch)
 		}
 	}
 
@@ -838,7 +838,7 @@ func (e *Execution) extractWorkflowOutputs() error {
 
 // runBranches begins executing one or more new execution branches in goroutines.
 // It does not wait for the branches to complete.
-func (e *Execution) runBranches(ctx context.Context, branches ...*branch) {
+func (e *Execution) runBranches(ctx context.Context, parentID string, branches ...*branch) {
 	for _, br := range branches {
 		branchID := br.ID()
 		e.addActiveBranch(branchID, br)
@@ -849,6 +849,7 @@ func (e *Execution) runBranches(ctx context.Context, branches ...*branch) {
 		// restarted. A freshly-created branch has no prior state, so
 		// this collapses to the initial set.
 		existing := e.state.GetBranchStates()[branchID]
+		parent := parentID
 		var (
 			stepOutputs         map[string]any
 			pendingWait         *WaitState
@@ -859,6 +860,7 @@ func (e *Execution) runBranches(ctx context.Context, branches ...*branch) {
 			activityHistoryStep string
 		)
 		if existing != nil {
+			parent = existing.ParentID
 			stepOutputs = existing.StepOutputs
 			pendingWait = existing.Wait
 			priorStart = existing.StartTime
@@ -876,6 +878,7 @@ func (e *Execution) runBranches(ctx context.Context, branches ...*branch) {
 
 		e.state.SetBranchState(branchID, &BranchState{
 			ID:                  branchID,
+			ParentID:            parent,
 			Status:              ExecutionStatusRunning,
 			CurrentStep:         br.CurrentStep().Name,
 			StartTime:           priorStart,
@@ -1064,7 +1067,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			newBranch := e.createBranchWithVariables(branchID, spec.Step, spec.Variables)
 			newBranches = append(newBranches, newBranch)
 		}
-		e.runBranches(ctx, newBranches...)
+		e.runBranches(ctx, snapshot.BranchID, newBranches...)
 	}
 
 	// A finished branch can be the last one that a join waits for. This comes
@@ -1156,9 +1159,6 @@ func (e *Execution) joinReady(step *Step) bool {
 		return false
 	}
 	states := e.state.GetBranchStates()
-	completed := func(id string) bool {
-		return states[id] != nil && states[id].Status == ExecutionStatusCompleted && !states[id].Stale
-	}
 	count := step.Join.Count
 	if count == 0 {
 		// A branch that has only the join ahead of it is about to arrive. Without
@@ -1174,7 +1174,7 @@ func (e *Execution) joinReady(step *Step) bool {
 	if named := step.Join.Branches; len(named) > 0 {
 		there := 0
 		for _, id := range named {
-			if completed(id) || slices.Contains(arrived, id) {
+			if e.thereAtJoin(step, id, states, arrived) {
 				there++
 			}
 		}
@@ -1184,7 +1184,7 @@ func (e *Execution) joinReady(step *Step) bool {
 	if count > 0 {
 		ended := 0
 		for id := range states {
-			if completed(id) {
+			if e.finishedForJoin(step, id, states, arrived) {
 				ended++
 			}
 		}
@@ -1204,6 +1204,70 @@ func (e *Execution) joinReady(step *Step) bool {
 		}
 	}
 	return true
+}
+
+// descendants returns the branches that the branch started, directly or not.
+func descendants(id string, states map[string]*BranchState) []string {
+	var ids []string
+	for other := range states {
+		// The depth bound guards against a cycle in a damaged checkpoint.
+		for parent, depth := states[other].ParentID, 0; parent != "" && depth <= len(states); depth++ {
+			if parent == id {
+				ids = append(ids, other)
+				break
+			}
+			if states[parent] == nil {
+				break
+			}
+			parent = states[parent].ParentID
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// finishedForJoin reports whether a branch ended and left nothing behind
+// that can still arrive at the join: none of the branches it started is
+// unfinished and able to reach the join, or waits at it.
+func (e *Execution) finishedForJoin(step *Step, id string, states map[string]*BranchState, arrived []string) bool {
+	state := states[id]
+	if state == nil || state.Status != ExecutionStatusCompleted || state.Stale {
+		return false
+	}
+	for _, other := range descendants(id, states) {
+		if slices.Contains(arrived, other) {
+			return false
+		}
+		switch states[other].Status {
+		case ExecutionStatusCompleted, ExecutionStatusFailed:
+			continue
+		}
+		if e.canReach(states[other].CurrentStep, step.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// arrivedFor returns the branch that stands for a named one at a join: the
+// branch itself when it arrived, else the first branch it started that did,
+// else "".
+func arrivedFor(id string, states map[string]*BranchState, arrived []string) string {
+	if slices.Contains(arrived, id) {
+		return id
+	}
+	for _, other := range descendants(id, states) {
+		if slices.Contains(arrived, other) {
+			return other
+		}
+	}
+	return ""
+}
+
+// thereAtJoin reports whether a named branch is there: it arrived, a branch
+// it started arrived, or it ended and nothing it started can still arrive.
+func (e *Execution) thereAtJoin(step *Step, id string, states map[string]*BranchState, arrived []string) bool {
+	return arrivedFor(id, states, arrived) != "" || e.finishedForJoin(step, id, states, arrived)
 }
 
 // comingBranches returns the unfinished branches that can still arrive at a join.
@@ -1319,7 +1383,7 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 	e.state.MarkStaleBranches(step, specs)
 	if len(specs) == 1 && specs[0].Name == "" {
 		// A single unnamed edge: the same branch goes on.
-		e.runBranches(ctx, e.createBranchWithVariables(continuing, specs[0].Step, variables))
+		e.runBranches(ctx, "", e.createBranchWithVariables(continuing, specs[0].Step, variables))
 		return nil
 	}
 	newBranches := make([]*branch, 0, len(specs))
@@ -1330,7 +1394,7 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step) error
 		}
 		newBranches = append(newBranches, e.createBranchWithVariables(branchID, spec.Step, spec.Variables))
 	}
-	e.runBranches(ctx, newBranches...)
+	e.runBranches(ctx, continuing, newBranches...)
 	return nil
 }
 
@@ -1351,8 +1415,13 @@ func (e *Execution) lateBranches(step *Step) []string {
 // mapped keys, or under the branch id when it has no mapping.
 func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[string]any {
 	states := e.state.GetBranchStates()
-	there := func(id string) bool {
-		return states[id] != nil && (states[id].Status == ExecutionStatusCompleted && !states[id].Stale || slices.Contains(arrived, id))
+	there := func(id string) bool { return e.thereAtJoin(step, id, states, arrived) }
+	// source is the branch whose variables stand for id.
+	source := func(id string) *BranchState {
+		if from := arrivedFor(id, states, arrived); from != "" {
+			return states[from]
+		}
+		return states[id]
 	}
 
 	joined := step.Join.Branches
@@ -1375,14 +1444,14 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[str
 		}
 		mapped[branchID] = true
 		if variableName == "" {
-			setNestedField(merged, destination, copyMap(states[branchID].Variables))
-		} else if value, exists := getNestedField(states[branchID].Variables, variableName); exists {
+			setNestedField(merged, destination, copyMap(source(branchID).Variables))
+		} else if value, exists := getNestedField(source(branchID).Variables, variableName); exists {
 			setNestedField(merged, destination, value)
 		}
 	}
 	for _, branchID := range joined {
 		if there(branchID) && !mapped[branchID] {
-			setNestedField(merged, branchID, copyMap(states[branchID].Variables))
+			setNestedField(merged, branchID, copyMap(source(branchID).Variables))
 		}
 	}
 	return merged
