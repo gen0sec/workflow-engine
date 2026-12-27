@@ -549,15 +549,6 @@ func (e *Execution) resumeFromCheckpoint(ctx context.Context, priorExecutionID s
 		return err
 	}
 
-	// A run whose last join ended it is saved as running with every branch
-	// completed. Nothing is left to run.
-	if e.state.GetStatus() != ExecutionStatusFailed && e.allBranchesCompleted() {
-		e.state.SetStatus(ExecutionStatusCompleted)
-		if e.state.GetEndTime().IsZero() {
-			e.state.SetTiming(e.state.GetStartTime(), time.Now())
-		}
-	}
-
 	// Return early if already completed.
 	if e.state.GetStatus() == ExecutionStatusCompleted {
 		e.logger.Info("execution already completed from checkpoint")
@@ -717,8 +708,12 @@ func (e *Execution) run(ctx context.Context) error {
 		PathCount:    e.activeBranchCount(),
 	})
 
-	// Start execution branches
-	if e.activeBranchCount() == 0 {
+	// Start execution branches. A run whose last join ended it is saved as
+	// running with every branch completed: nothing is left to start, and it
+	// ends the normal way below.
+	if e.activeBranchCount() == 0 && e.allBranchesCompleted() {
+		e.logger.Info("resuming execution from checkpoint", "active_paths", 0)
+	} else if e.activeBranchCount() == 0 {
 		// Starting fresh - create initial branch
 		startStep := e.workflow.Start()
 		e.runBranches(ctx, e.createBranch("main", startStep))
