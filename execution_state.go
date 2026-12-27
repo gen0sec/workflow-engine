@@ -3,6 +3,7 @@ package workflow
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -18,7 +19,19 @@ type BranchState struct {
 	ID          string `json:"id"`
 	// ParentID is the branch that started this one, empty for the first
 	// branch and in checkpoints from before the field existed.
-	ParentID     string          `json:"parent_id,omitempty"`
+	ParentID string `json:"parent_id,omitempty"`
+	// Start numbers the start of this branch. A branch that goes on keeps its
+	// number; a name that starts again gets a new one. Zero means it is not
+	// known, as in checkpoints from before the field existed: nothing is then
+	// taken to have been started by this branch.
+	Start int `json:"start,omitempty"`
+	// ParentStart is the Start of the parent when this branch began.
+	ParentStart int `json:"parent_start,omitempty"`
+	// Origins maps the ids that a join names to the Start of the ancestor of
+	// this branch that had the id. A branch belongs to a named branch only
+	// while Origins holds the current Start of that name, so a name that
+	// started again does not own what an earlier start began.
+	Origins      map[string]int  `json:"origins,omitempty"`
 	Status       ExecutionStatus `json:"status"`
 	CurrentStep  string          `json:"current_step"`
 	StartTime    time.Time       `json:"start_time,omitzero"`
@@ -80,6 +93,9 @@ func (p *BranchState) Copy() *BranchState {
 	return &BranchState{
 		ID:                  p.ID,
 		ParentID:            p.ParentID,
+		Start:               p.Start,
+		ParentStart:         p.ParentStart,
+		Origins:             maps.Clone(p.Origins),
 		progressSeq:         p.progressSeq,
 		Status:              p.Status,
 		CurrentStep:         p.CurrentStep,
@@ -109,6 +125,11 @@ type executionState struct {
 	inputs       map[string]any
 	outputs      map[string]any
 	pathCounter  int
+	// startCounter numbers the starts of branches (see BranchState.Start).
+	startCounter int
+	// originNames are the ids that a join of the workflow names. Branches
+	// record the Start of their ancestors that have one of them.
+	originNames  map[string]bool
 	branchStates map[string]*BranchState
 	joinStates   map[string]*JoinState // stepName -> JoinState
 	mutex        sync.RWMutex
@@ -515,6 +536,7 @@ func (s *executionState) ToCheckpoint() *Checkpoint {
 		BranchStates:  copyBranchStates(s.branchStates),
 		JoinStates:    copyJoinStates(s.joinStates),
 		BranchCounter: s.pathCounter,
+		StartCounter:  s.startCounter,
 		StartTime:     s.startTime,
 		EndTime:       s.endTime,
 		CheckpointAt:  time.Now(),
@@ -542,6 +564,7 @@ func (s *executionState) FromCheckpoint(checkpoint *Checkpoint) {
 	}
 
 	s.pathCounter = checkpoint.BranchCounter
+	s.startCounter = checkpoint.StartCounter
 	s.startTime = checkpoint.StartTime
 	s.endTime = checkpoint.EndTime
 	s.err = checkpoint.Error

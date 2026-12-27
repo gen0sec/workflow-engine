@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,9 @@ type joinRun struct {
 	steps []*Step
 	after atomic.Int32
 	state map[string]any // what the last "after" step saw
+
+	mu   sync.Mutex
+	seen []map[string]any // what every run of "after" saw, in order
 }
 
 func (j *joinRun) execute(t *testing.T, cp Checkpointer, resume string) (*Execution, *ExecutionResult) {
@@ -38,7 +42,10 @@ func (j *joinRun) execute(t *testing.T, cp Checkpointer, resume string) (*Execut
 		for _, k := range ctx.Keys() {
 			seen[k], _ = ctx.Get(k)
 		}
+		j.mu.Lock()
 		j.state = seen
+		j.seen = append(j.seen, seen)
+		j.mu.Unlock()
 		return nil, nil
 	}))
 	reg.MustRegister(ActivityFunc("one", func(Context, map[string]any) (any, error) { return 1, nil }))
@@ -388,7 +395,7 @@ func TestABranchStateWithoutAParentLoads(t *testing.T) {
 	var old BranchState
 	require.NoError(t, json.Unmarshal([]byte(`{"id":"main","status":"running","current_step":"a"}`), &old))
 	require.Equal(t, "", old.ParentID)
-	require.Empty(t, descendants("main", map[string]*BranchState{"main": &old}))
+	require.Empty(t, ancestorsOf("main", map[string]*BranchState{"main": &old}))
 
 	child := &BranchState{ID: "x", ParentID: "main"}
 	require.Equal(t, "main", child.Copy().ParentID)

@@ -133,32 +133,43 @@ func TestACheckpointAfterAWaitTimedOutHasNoWait(t *testing.T) {
 	require.True(t, routed > 0)
 }
 
-func TestARestartedBranchTakesTheParentThatStartedItNow(t *testing.T) {
-	for name, tc := range map[string]struct{ parent, want string }{
-		"started by another branch": {"b", "b"},
-		"resumed":                   {"", "a"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			e, _ := progressRig(t, &BranchState{Status: ExecutionStatusCompleted, CurrentStep: "n"}, "n")
-			step, _ := e.workflow.GetStep("n")
-			e.state.SetBranchState("x", &BranchState{ID: "x", ParentID: "a", Status: ExecutionStatusCompleted, StepOutputs: map[string]any{}})
-			e.runBranches(context.Background(), tc.parent, newBranch("x", step, e.branchOptions))
-			require.Equal(t, tc.want, e.state.GetBranchStates()["x"].ParentID)
-			select {
-			case <-e.branchSnapshots:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the branch did not run")
-			}
-		})
-	}
+func TestAResumedBranchKeepsItsStartAndAFreshOneGetsANewNumber(t *testing.T) {
+	e, _ := progressRig(t, &BranchState{Status: ExecutionStatusCompleted, CurrentStep: "n"}, "n")
+	step, _ := e.workflow.GetStep("n")
+	e.state.SetBranchState("x", &BranchState{ID: "x", ParentID: "a", Start: 7, ParentStart: 3, Origins: map[string]int{"a": 3}, Status: ExecutionStatusCompleted, StepOutputs: map[string]any{}})
+	e.state.apply(func(s *executionState) { s.startCounter = 9 })
+
+	require.NoError(t, e.registerBranches("", false, nil, newBranch("x", step, e.branchOptions)))
+	got := e.state.GetBranchStates()["x"]
+	require.Equal(t, 7, got.Start)
+	require.Equal(t, "a", got.ParentID)
+	require.Equal(t, map[string]int{"a": 3}, got.Origins)
+
+	e.state.apply(func(s *executionState) { s.branchStates["x"].Status = ExecutionStatusCompleted })
+	require.NoError(t, e.registerBranches("", true, nil, newBranch("x", step, e.branchOptions)))
+	require.Equal(t, 10, e.state.GetBranchStates()["x"].Start)
 }
 
-func TestDescendantsOfBranchesThatStartEachOther(t *testing.T) {
+func TestAncestorsOfBranchesThatStartEachOther(t *testing.T) {
+	// A damaged checkpoint can name parents that start each other.
 	states := map[string]*BranchState{
-		"a": {ID: "a", ParentID: "b"},
-		"b": {ID: "b", ParentID: "a"},
-		"c": {ID: "c", ParentID: "b"},
+		"a": {ID: "a", ParentID: "b", Start: 1, ParentStart: 2},
+		"b": {ID: "b", ParentID: "a", Start: 2, ParentStart: 1},
+		"c": {ID: "c", ParentID: "b", Start: 3, ParentStart: 2},
 	}
-	require.Equal(t, []string{"b", "c"}, descendants("a", states))
-	require.Equal(t, []string{"a", "c"}, descendants("b", states))
+	require.Equal(t, map[string]bool{"a": true, "b": true}, ancestorsOf("c", states))
+	require.Equal(t, map[string]bool{"b": true}, ancestorsOf("a", states))
+}
+
+func TestAnAncestorThatStartedAgainOwnsNothingOfItsEarlierStart(t *testing.T) {
+	states := map[string]*BranchState{
+		"a": {ID: "a", ParentID: "a", Start: 3, ParentStart: 1, Origins: map[string]int{"a": 1}},
+		"b": {ID: "b", ParentID: "a", Start: 4, ParentStart: 1, Origins: map[string]int{"a": 1, "x": 0}},
+		"c": {ID: "c", ParentID: "a", Start: 5, ParentStart: 3, Origins: map[string]int{"a": 3, "x": 2}},
+		"x": {ID: "x", Start: 2},
+	}
+	require.Empty(t, ancestorsOf("b", states))
+	require.Equal(t, map[string]bool{"a": true, "x": true}, ancestorsOf("c", states))
+	// With no start numbers, as in an old checkpoint, nothing is known.
+	require.Empty(t, ancestorsOf("c", map[string]*BranchState{"c": {ID: "c", ParentID: "a"}, "a": {ID: "a"}}))
 }

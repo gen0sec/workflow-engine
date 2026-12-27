@@ -258,6 +258,23 @@ func NewExecution(wf *Workflow, reg *ActivityRegistry, opts ...ExecutionOption) 
 
 	activities := reg.asMap()
 	state := newExecutionState(cfg.executionID, wf.Name(), inputs)
+	for _, step := range wf.Steps() {
+		if step.Join == nil {
+			continue
+		}
+		for _, id := range step.Join.Branches {
+			if state.originNames == nil {
+				state.originNames = map[string]bool{}
+			}
+			state.originNames[id] = true
+		}
+		for key := range step.Join.BranchMappings {
+			if state.originNames == nil {
+				state.originNames = map[string]bool{}
+			}
+			state.originNames[strings.SplitN(key, ".", 2)[0]] = true
+		}
+	}
 
 	execution := &Execution{
 		workflow:           wf,
@@ -683,13 +700,13 @@ func (e *Execution) run(ctx context.Context) error {
 	if e.activeBranchCount() == 0 {
 		// Starting fresh - create initial branch
 		startStep := e.workflow.Start()
-		e.runBranches(ctx, "", e.createBranch("main", startStep))
+		e.runBranches(ctx, e.createBranch("main", startStep))
 	} else {
 		// Resuming from checkpoint - restart active branches
 		resumingBranches := e.activeBranchesSnapshot()
 		e.logger.Info("resuming execution from checkpoint", "active_paths", len(resumingBranches))
 		for _, branch := range resumingBranches {
-			e.runBranches(ctx, "", branch)
+			e.runBranches(ctx, branch)
 		}
 	}
 
@@ -864,8 +881,8 @@ func outputBranch(out *Output, states map[string]*BranchState) (string, *BranchS
 
 // runBranches begins executing one or more new execution branches in goroutines.
 // It does not wait for the branches to complete.
-func (e *Execution) runBranches(ctx context.Context, parentID string, branches ...*branch) {
-	_ = e.registerBranches(parentID, false, nil, branches...)
+func (e *Execution) runBranches(ctx context.Context, branches ...*branch) {
+	_ = e.registerBranches("", false, nil, branches...)
 	e.launchBranches(ctx, branches...)
 }
 
@@ -887,8 +904,14 @@ func (e *Execution) registerBranches(parentID string, fresh bool, with func(s *e
 				}
 			}
 		}
+		// The parent is read before any branch is registered: a branch can
+		// take the name of its parent.
+		var parent *BranchState
+		if p := s.branchStates[parentID]; p != nil {
+			parent = p.Copy()
+		}
 		for _, br := range branches {
-			s.registerBranch(parentID, fresh, br)
+			s.registerBranch(parent, fresh, br)
 		}
 	})
 	return err
@@ -897,14 +920,13 @@ func (e *Execution) registerBranches(parentID string, fresh bool, with func(s *e
 // registerBranch preserves prior BranchState fields (step outputs, pending
 // Wait, pause flag, activity history) when a resumed branch is being
 // restarted. A freshly-created branch has no prior state, so this collapses to
-// the initial set.
-func (s *executionState) registerBranch(parentID string, fresh bool, br *branch) {
+// the initial set. parent is the state of the branch that starts it, if any.
+func (s *executionState) registerBranch(parent *BranchState, fresh bool, br *branch) {
 	branchID := br.ID()
 	existing := s.branchStates[branchID]
 	if fresh {
 		existing = nil
 	}
-	parent := parentID
 	var (
 		stepOutputs         map[string]any
 		pendingWait         *WaitState
@@ -913,11 +935,12 @@ func (s *executionState) registerBranch(parentID string, fresh bool, br *branch)
 		pauseReason         string
 		activityHistory     map[string]any
 		activityHistoryStep string
+		parentID            string
+		start, parentStart  int
+		origins             map[string]int
 	)
 	if existing != nil {
-		if parent == "" {
-			parent = existing.ParentID
-		}
+		parentID, start, parentStart, origins = existing.ParentID, existing.Start, existing.ParentStart, existing.Origins
 		stepOutputs = existing.StepOutputs
 		pendingWait = existing.Wait
 		priorStart = existing.StartTime
@@ -925,6 +948,22 @@ func (s *executionState) registerBranch(parentID string, fresh bool, br *branch)
 		pauseReason = existing.PauseReason
 		activityHistory = existing.ActivityHistory
 		activityHistoryStep = existing.ActivityHistoryStep
+	} else {
+		s.startCounter++
+		start = s.startCounter
+		if parent != nil {
+			parentID = parent.ID
+			origins = maps.Clone(parent.Origins)
+			if parent.Start != 0 {
+				parentStart = parent.Start
+				if s.originNames[parent.ID] {
+					if origins == nil {
+						origins = map[string]int{}
+					}
+					origins[parent.ID] = parent.Start
+				}
+			}
+		}
 	}
 	if stepOutputs == nil {
 		stepOutputs = map[string]any{}
@@ -935,7 +974,10 @@ func (s *executionState) registerBranch(parentID string, fresh bool, br *branch)
 
 	s.branchStates[branchID] = (&BranchState{
 		ID:                  branchID,
-		ParentID:            parent,
+		ParentID:            parentID,
+		Start:               start,
+		ParentStart:         parentStart,
+		Origins:             origins,
 		Status:              ExecutionStatusRunning,
 		CurrentStep:         br.CurrentStep().Name,
 		StartTime:           priorStart,
@@ -1222,8 +1264,12 @@ func (e *Execution) processJoinRequest(ctx context.Context, snapshot branchSnaps
 // join does not name, so a branch made only to wait, then the named ones in
 // their order. The choice does not depend on which one arrived first.
 func (e *Execution) arrivedBranches(step *Step) []string {
+	return arrivedIn(step, e.state.GetBranchStates())
+}
+
+func arrivedIn(step *Step, states map[string]*BranchState) []string {
 	var ids []string
-	for id, state := range e.state.GetBranchStates() {
+	for id, state := range states {
 		if state.Status == ExecutionStatusWaiting && state.CurrentStep == step.Name {
 			ids = append(ids, id)
 		}
@@ -1240,11 +1286,12 @@ func (e *Execution) arrivedBranches(step *Step) []string {
 // joinReady reports whether a join has all it waits for. A branch is there
 // when it arrived at the join or when it ended.
 func (e *Execution) joinReady(step *Step) bool {
-	arrived := e.arrivedBranches(step)
+	states := e.state.GetBranchStates()
+	view := e.newJoinView(step, states)
+	arrived := view.arrived
 	if len(arrived) == 0 {
 		return false
 	}
-	states := e.state.GetBranchStates()
 	count := step.Join.Count
 	if count == 0 {
 		// A branch that has only the join ahead of it is about to arrive. Without
@@ -1260,7 +1307,7 @@ func (e *Execution) joinReady(step *Step) bool {
 	if named := step.Join.Branches; len(named) > 0 {
 		there := 0
 		for _, id := range named {
-			if e.thereAtJoin(step, id, states, arrived) {
+			if view.there(id) {
 				there++
 			}
 		}
@@ -1270,7 +1317,7 @@ func (e *Execution) joinReady(step *Step) bool {
 	if count > 0 {
 		ended := 0
 		for id := range states {
-			if e.finishedForJoin(step, id, states, arrived) {
+			if view.finished(id) {
 				ended++
 			}
 		}
@@ -1292,94 +1339,119 @@ func (e *Execution) joinReady(step *Step) bool {
 	return true
 }
 
-// descendants returns the branches that the branch started, directly or not.
-func descendants(id string, states map[string]*BranchState) []string {
-	var ids []string
-	for other := range states {
-		if other == id {
-			continue
-		}
-		// The depth bound guards against a cycle in a damaged checkpoint.
-		for parent, depth := states[other].ParentID, 0; parent != "" && depth <= len(states); depth++ {
-			if parent == id {
-				ids = append(ids, other)
-				break
-			}
-			if states[parent] == nil {
-				break
-			}
-			parent = states[parent].ParentID
+// ancestorsOf returns the ids of the branches that started the branch, directly
+// or not, and that are still the ones that did: a name that started again does
+// not own what its earlier start began. A branch without a start number has no
+// known ancestors.
+func ancestorsOf(id string, states map[string]*BranchState) map[string]bool {
+	state := states[id]
+	if state == nil || state.Start == 0 {
+		return nil
+	}
+	ancestors := map[string]bool{}
+	for name, start := range state.Origins {
+		if other := states[name]; other != nil && other.Start == start && name != id {
+			ancestors[name] = true
 		}
 	}
-	slices.Sort(ids)
-	return ids
+	// The chain of parents reaches ancestors that no join names. Start numbers
+	// grow along it, so it ends; the bound guards against a damaged checkpoint.
+	for cur, depth := state, 0; cur.ParentID != "" && cur.ParentStart != 0 && depth <= len(states); depth++ {
+		parent := states[cur.ParentID]
+		if parent == nil || parent.Start != cur.ParentStart {
+			break
+		}
+		if parent.ID != id {
+			ancestors[parent.ID] = true
+		}
+		cur = parent
+	}
+	return ancestors
 }
 
-// finishedForJoin reports whether a branch ended and left nothing behind
-// that can still arrive at the join: none of the branches it started is
-// unfinished and able to reach the join, or waits at it.
-func (e *Execution) finishedForJoin(step *Step, id string, states map[string]*BranchState, arrived []string) bool {
-	state := states[id]
+// joinView is what a join check knows about the branches around one join. It
+// is built in one pass over the branches, with no walk per branch.
+type joinView struct {
+	step    *Step
+	states  map[string]*BranchState
+	arrived []string
+	// arrivedUnder lists, per branch, the arrived branches that it started.
+	arrivedUnder map[string][]string
+	// comingUnder holds the branches that started a branch that is unfinished,
+	// did not arrive and can reach the join.
+	comingUnder map[string]bool
+}
+
+func (e *Execution) newJoinView(step *Step, states map[string]*BranchState) *joinView {
+	v := &joinView{
+		step:         step,
+		states:       states,
+		arrived:      arrivedIn(step, states),
+		arrivedUnder: map[string][]string{},
+		comingUnder:  map[string]bool{},
+	}
+	named := func(id string) bool { return slices.Contains(step.Join.Branches, id) }
+	for _, id := range v.arrived {
+		if named(id) {
+			continue // a branch the join names stands for itself only
+		}
+		for ancestor := range ancestorsOf(id, states) {
+			v.arrivedUnder[ancestor] = append(v.arrivedUnder[ancestor], id)
+		}
+	}
+	for id, state := range states {
+		switch state.Status {
+		case ExecutionStatusCompleted, ExecutionStatusFailed:
+			continue
+		}
+		if slices.Contains(v.arrived, id) || named(id) || !e.canReach(state.CurrentStep, step.Name) {
+			continue
+		}
+		for ancestor := range ancestorsOf(id, states) {
+			v.comingUnder[ancestor] = true
+		}
+	}
+	for _, ids := range v.arrivedUnder {
+		slices.Sort(ids)
+	}
+	return v
+}
+
+// finished reports whether a branch ended and left nothing behind that can
+// still arrive at the join: none of the branches it started waits at it or is
+// unfinished and able to reach it.
+func (v *joinView) finished(id string) bool {
+	state := v.states[id]
 	if state == nil || state.Status != ExecutionStatusCompleted || state.Stale {
 		return false
 	}
-	for _, other := range descendants(id, states) {
-		if slices.Contains(arrived, other) {
-			return false
-		}
-		switch states[other].Status {
-		case ExecutionStatusCompleted, ExecutionStatusFailed:
-			continue
-		}
-		if e.canReach(states[other].CurrentStep, step.Name) {
-			return false
-		}
-	}
-	return true
-}
-
-// stillComing reports whether a branch started by the branch can still arrive
-// at the join: it is unfinished, did not arrive and can reach it.
-func (e *Execution) stillComing(step *Step, id string, states map[string]*BranchState, arrived []string) bool {
-	for _, other := range descendants(id, states) {
-		if slices.Contains(arrived, other) {
-			continue
-		}
-		switch states[other].Status {
-		case ExecutionStatusCompleted, ExecutionStatusFailed:
-			continue
-		}
-		if e.canReach(states[other].CurrentStep, step.Name) {
-			return true
-		}
-	}
-	return false
+	return len(v.arrivedUnder[id]) == 0 && !v.comingUnder[id]
 }
 
 // arrivedFor returns the branches that stand for a named one at a join: the
 // branch itself when it arrived, then the branches it started that did, in
 // the order of their ids.
-func arrivedFor(id string, states map[string]*BranchState, arrived []string) []string {
+func (v *joinView) arrivedFor(id string) []string {
 	var ids []string
-	if slices.Contains(arrived, id) {
+	if slices.Contains(v.arrived, id) {
 		ids = append(ids, id)
 	}
-	for _, other := range descendants(id, states) {
-		if slices.Contains(arrived, other) {
-			ids = append(ids, other)
-		}
-	}
-	return ids
+	return append(ids, v.arrivedUnder[id]...)
 }
 
-// thereAtJoin reports whether a named branch is there. It is when it or a
-// branch it started arrived, or when it ended, and no branch it started can
-// still arrive.
-func (e *Execution) thereAtJoin(step *Step, id string, states map[string]*BranchState, arrived []string) bool {
-	if len(arrivedFor(id, states, arrived)) > 0 {
-		return !e.stillComing(step, id, states, arrived)
+// there reports whether a named branch is there. It is when it or a branch it
+// started arrived, or when it ended, and no branch it started can still
+// arrive. A branch that is unfinished and did not arrive is not there, whatever
+// it started.
+func (v *joinView) there(id string) bool {
+	if len(v.arrivedFor(id)) > 0 {
+		state := v.states[id]
+		if state == nil || (state.Status != ExecutionStatusCompleted && !slices.Contains(v.arrived, id)) {
+			return false
+		}
+		return !v.comingUnder[id]
 	}
-	return e.finishedForJoin(step, id, states, arrived)
+	return v.finished(id)
 }
 
 // comingBranches returns the unfinished branches that can still arrive at a join.
@@ -1537,14 +1609,15 @@ func (e *Execution) lateBranches(step *Step) []string {
 // mapped keys, or under the branch id when it has no mapping.
 func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[string]any {
 	states := e.state.GetBranchStates()
-	there := func(id string) bool { return e.thereAtJoin(step, id, states, arrived) }
+	view := e.newJoinView(step, states)
+	there := view.there
 	// source returns the variables that stand for id: its own, or when it did
 	// not arrive, those of the branches it started that did. With several, the
 	// variables of the branch itself come first, then those of the branches it
 	// started in the order of their ids. A later one replaces an earlier one
 	// where they share a name.
 	source := func(id string) map[string]any {
-		from := arrivedFor(id, states, arrived)
+		from := view.arrivedFor(id)
 		if len(from) == 0 {
 			return states[id].Variables
 		}
