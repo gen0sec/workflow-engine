@@ -934,8 +934,34 @@ func (e *Execution) registerBranches(parentID string, fresh bool, with func(s *e
 		for _, br := range branches {
 			s.registerBranch(parent, fresh, br)
 		}
+		e.carryLateness(s, parentID, branches)
 	})
 	return err
+}
+
+// carryLateness keeps the late branches of the joins up to date when a branch
+// ends a step. The branches that a late branch starts are late too, while they
+// can reach the join. A branch of a late name that no late branch started
+// belongs to a new round. A late branch that ended without arriving is dropped.
+func (e *Execution) carryLateness(s *executionState, parentID string, branches []*branch) {
+	for name, js := range s.joinStates {
+		if len(js.Late) == 0 {
+			continue
+		}
+		parentLate := slices.Contains(js.Late, parentID)
+		late := slices.Clone(js.Late)
+		for _, br := range branches {
+			late = slices.DeleteFunc(late, func(id string) bool { return id == br.ID() })
+			if parentLate && e.canReach(br.currentStep.Name, name) {
+				late = append(late, br.ID())
+			}
+		}
+		late = slices.DeleteFunc(late, func(id string) bool {
+			st := s.branchStates[id]
+			return st == nil || st.Status == ExecutionStatusCompleted || st.Status == ExecutionStatusFailed
+		})
+		js.Late = late
+	}
 }
 
 // registerBranch preserves prior BranchState fields (step outputs, pending
