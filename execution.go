@@ -1624,6 +1624,9 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[str
 	// started in the order of their ids. A later one replaces an earlier one
 	// where they share a name.
 	source := func(id string) map[string]any {
+		if !e.joinNamesBranch(step, id) {
+			return states[id].Variables
+		}
 		from := view.arrivedFor(id)
 		if len(from) == 0 {
 			return states[id].Variables
@@ -1669,6 +1672,20 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string) map[str
 		}
 	}
 	return merged
+}
+
+// joinNamesBranch reports whether the join lists id, in its branches or in a
+// branch mapping. Only a listed name stands for the branches it started.
+func (e *Execution) joinNamesBranch(step *Step, id string) bool {
+	if slices.Contains(step.Join.Branches, id) {
+		return true
+	}
+	for key := range step.Join.BranchMappings {
+		if name, _ := e.parseBranchMapping(key); name == id {
+			return true
+		}
+	}
+	return false
 }
 
 // parseBranchMapping parses a branch mapping key into branchID and optional variable name
