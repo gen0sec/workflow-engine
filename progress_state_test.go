@@ -139,14 +139,14 @@ func TestAResumedBranchKeepsItsStartAndAFreshOneGetsANewNumber(t *testing.T) {
 	e.state.SetBranchState("x", &BranchState{ID: "x", ParentID: "a", Start: 7, ParentStart: 3, Origins: map[string]int{"a": 3}, Status: ExecutionStatusCompleted, StepOutputs: map[string]any{}})
 	e.state.apply(func(s *executionState) { s.startCounter = 9 })
 
-	require.NoError(t, e.registerBranches(startResume, "", nil, false, nil, newBranch("x", step, e.branchOptions)))
+	require.NoError(t, e.registerBranches(startResume, "", "", nil, false, nil, newBranch("x", step, e.branchOptions)))
 	got := e.state.GetBranchStates()["x"]
 	require.Equal(t, 7, got.Start)
 	require.Equal(t, "a", got.ParentID)
 	require.Equal(t, map[string]int{"a": 3}, got.Origins)
 
 	e.state.apply(func(s *executionState) { s.branchStates["x"].Status = ExecutionStatusCompleted })
-	require.NoError(t, e.registerBranches(startFork, "", nil, true, nil, newBranch("x", step, e.branchOptions)))
+	require.NoError(t, e.registerBranches(startFork, "", "", nil, true, nil, newBranch("x", step, e.branchOptions)))
 	require.Equal(t, 10, e.state.GetBranchStates()["x"].Start)
 }
 

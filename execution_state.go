@@ -32,7 +32,12 @@ type BranchState struct {
 	// this branch that had the id. A branch belongs to a named branch only
 	// while Origins holds the current Start of that name, so a name that
 	// started again does not own what an earlier start began.
-	Origins      map[string]int  `json:"origins,omitempty"`
+	Origins map[string]int `json:"origins,omitempty"`
+	// Forks maps the Start of each ancestor of this branch to the step at
+	// which that ancestor started the branch of this lineage. It is empty in
+	// checkpoints from before the field existed, and what needs it then goes
+	// without.
+	Forks        map[int]string  `json:"forks,omitempty"`
 	Status       ExecutionStatus `json:"status"`
 	CurrentStep  string          `json:"current_step"`
 	StartTime    time.Time       `json:"start_time,omitzero"`
@@ -97,6 +102,7 @@ func (p *BranchState) Copy() *BranchState {
 		Start:               p.Start,
 		ParentStart:         p.ParentStart,
 		Origins:             maps.Clone(p.Origins),
+		Forks:               maps.Clone(p.Forks),
 		progressSeq:         p.progressSeq,
 		Status:              p.Status,
 		CurrentStep:         p.CurrentStep,
@@ -316,6 +322,7 @@ func (s *executionState) GetBranchStatesForJoins() map[string]*BranchState {
 			Start:       b.Start,
 			ParentStart: b.ParentStart,
 			Origins:     maps.Clone(b.Origins),
+			Forks:       maps.Clone(b.Forks),
 			Status:      b.Status,
 			CurrentStep: b.CurrentStep,
 			Stale:       b.Stale,
@@ -500,6 +507,19 @@ func (s *executionState) isLate(branchID string) bool {
 		}
 	}
 	return false
+}
+
+// lateJoins returns the names of the joins that went on without the branch.
+func (s *executionState) lateJoins(branchID string) []string {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	var names []string
+	for name, js := range s.joinStates {
+		if slices.Contains(js.Late, branchID) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (s *executionState) setLateBranches(stepName string, late []string) {

@@ -1,6 +1,10 @@
 package workflow
 
-import "sync"
+import (
+	"slices"
+	"strings"
+	"sync"
+)
 
 // joinOrder tells how the steps of a workflow lie in one round: whether a
 // step can lead to another without the run starting over. A loop in the
@@ -13,7 +17,7 @@ type joinOrder struct {
 	dominators map[string]map[string]bool
 
 	mu    sync.Mutex
-	reach map[[2]string]bool
+	reach map[[3]string]bool
 
 	canMu  sync.Mutex
 	canHit map[[2]string]bool
@@ -101,25 +105,38 @@ func (w *Workflow) computeDominators() {
 	w.order.dominators = dom
 }
 
-// reachesInRound reports whether the step to can be reached from the step
+func (w *Workflow) reachesInRound(from, to string) bool {
+	return w.reachesInRoundScoped(from, to, nil)
+}
+
+// reachesInRoundScoped reports whether the step to can be reached from the step
 // from without passing a step that every path to both of them passes. The
 // two steps themselves do not count as such a step, the start step does.
-func (w *Workflow) reachesInRound(from, to string) bool {
+//
+// scope holds the steps at which the branches that wait were started. A step
+// that every path to both passes cuts only if every path to a step of scope
+// passes it too: a step that comes after where they were started belongs to
+// one branch, not to what they have in common. With no scope all of them cut.
+func (w *Workflow) reachesInRoundScoped(from, to string, scope []string) bool {
 	w.order.once.Do(w.computeDominators)
-	key := [2]string{from, to}
+	key := [3]string{from, to, strings.Join(scope, "\x00")}
 	w.order.mu.Lock()
 	defer w.order.mu.Unlock()
 	if got, ok := w.order.reach[key]; ok {
 		return got
 	}
 	if w.order.reach == nil {
-		w.order.reach = map[[2]string]bool{}
+		w.order.reach = map[[3]string]bool{}
 	}
 	cut := map[string]bool{}
 	for name := range w.order.dominators[from] {
-		if w.order.dominators[to][name] && name != from && name != to {
-			cut[name] = true
+		if !w.order.dominators[to][name] || name == from || name == to {
+			continue
 		}
+		if slices.ContainsFunc(scope, func(at string) bool { return !w.order.dominators[at][name] }) {
+			continue
+		}
+		cut[name] = true
 	}
 	found := false
 	seen := map[string]bool{from: true}

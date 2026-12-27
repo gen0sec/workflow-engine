@@ -149,7 +149,12 @@ func (sp shapeSpec) steps(rng *rand.Rand) []*Step {
 
 // run runs the workflow once and returns how often each "w" step ran.
 func runShape(steps []*Step, delay func(string) time.Duration) (*ExecutionResult, map[string]int, error) {
-	wf, err := New(Options{Name: "shapes", Steps: steps})
+	return runShapeOutputs(steps, nil, delay)
+}
+
+// runShapeOutputs is runShape for a workflow with outputs.
+func runShapeOutputs(steps []*Step, outputs []*Output, delay func(string) time.Duration) (*ExecutionResult, map[string]int, error) {
+	wf, err := New(Options{Name: "shapes", Steps: steps, Outputs: outputs})
 	if err != nil {
 		return nil, nil, err
 	}
