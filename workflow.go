@@ -78,6 +78,8 @@ type Workflow struct {
 	start        *Step
 	initialState map[string]any
 	groups       []*Group
+
+	order joinOrder
 }
 
 // New returns a new Workflow configured with the given options.

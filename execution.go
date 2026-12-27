@@ -1314,33 +1314,16 @@ func (e *Execution) checkAndResumeJoins(ctx context.Context) error {
 	}
 }
 
-// innermostBlockedJoin returns, among the joins that are ready once the
-// waiters outside of them are left out, the one whose scope started last. It
-// returns nil when none is ready or when the choice would be a guess: the
-// scopes of two ready joins are equal or unknown.
+// innermostBlockedJoin returns the first join that is ready once the waiters
+// that it blocks are left out (see blockedWaiters). Two joins cannot both be
+// ready that way unless neither has to wait for the other.
 func (e *Execution) innermostBlockedJoin() *Step {
-	states := e.state.GetBranchStates()
-	var (
-		best      *Step
-		bestStart int
-		tied      bool
-	)
 	for _, step := range e.workflow.Steps() {
-		if step.Join == nil || !e.joinReady(step, true) {
-			continue
-		}
-		start := scopeStart(arrivedIn(step, states), states)
-		switch {
-		case best == nil || start > bestStart:
-			best, bestStart, tied = step, start, false
-		case start == bestStart:
-			tied = true
+		if step.Join != nil && e.joinReady(step, true) {
+			return step
 		}
 	}
-	if best == nil || bestStart == 0 || tied {
-		return nil
-	}
-	return best
+	return nil
 }
 
 // scopeStart returns the start number of the nearest branch that started all
@@ -1654,9 +1637,12 @@ func (e *Execution) comingBranches(step *Step, useBlocked bool) []string {
 // complete without a branch that is at this join or on its way to it. Such a
 // branch cannot move before this join does, so it is not coming to it.
 //
-// A waiter only counts as blocked when this join is the inner one: the branches
-// that wait here were started by a branch that started later than the one that
-// started the branches at the other join. Where that is equal or unknown the
+// The graph of the steps tells which join is the inner one (see
+// reachesInRound). A waiter at a join that leads here in a round is coming. A
+// waiter at a join that this one leads to can be blocked, and so can one at a
+// join that neither leads to the other: it can only get here by going round
+// the loop, which needs this join first. Where each leads to the other, the
+// start numbers of the branches decide, and where they tie or are not known the
 // waiter stays, and the run ends with an error that says what waits.
 func (e *Execution) blockedWaiters(step *Step, states map[string]*BranchState, arrived []string) map[string]bool {
 	var waiters []string
@@ -1698,17 +1684,26 @@ func (e *Execution) blockedWaiters(step *Step, states map[string]*BranchState, a
 		here = append(here, member{state.CurrentStep, names})
 	}
 	blocked := map[string]bool{}
-	hereScope := scopeStart(arrived, states)
-	scopes := map[string]int{}
+	hereScope := -1
 	for _, id := range waiters {
 		other, _ := e.workflow.GetStep(states[id].CurrentStep)
-		scope, ok := scopes[other.Name]
-		if !ok {
-			scope = scopeStart(arrivedIn(other, states), states)
-			scopes[other.Name] = scope
-		}
-		if hereScope == 0 || scope == 0 || hereScope <= scope {
+		// A join that leads to this one in a round is the inner one. Only when
+		// each leads to the other, the branches that started them tell.
+		if !e.workflow.reachesInRound(other.Name, step.Name) && !e.workflow.reachesInRound(step.Name, other.Name) {
+			blocked[id] = true
 			continue
+		}
+		if e.workflow.reachesInRound(other.Name, step.Name) {
+			if !e.workflow.reachesInRound(step.Name, other.Name) {
+				continue
+			}
+			if hereScope < 0 {
+				hereScope = scopeStart(arrived, states)
+			}
+			scope := scopeStart(arrivedIn(other, states), states)
+			if hereScope == 0 || scope == 0 || hereScope <= scope {
+				continue
+			}
 		}
 		for _, m := range here {
 			if !e.canReach(m.step, other.Name) {
@@ -1742,15 +1737,7 @@ func (e *Execution) canReach(from, to string) bool {
 			continue
 		}
 		seen[name] = true
-		for _, edge := range step.Next {
-			next = append(next, edge.Step)
-		}
-		for _, handler := range step.Catch {
-			next = append(next, handler.Next)
-		}
-		if step.WaitSignal != nil && step.WaitSignal.OnTimeout != "" {
-			next = append(next, step.WaitSignal.OnTimeout)
-		}
+		next = append(next, step.successors()...)
 	}
 	return false
 }

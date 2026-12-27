@@ -151,10 +151,14 @@ needs a branch that is here, or on its way here.
 
 The order of the steps in the definition decides nothing. A join that is ready
 on its own is completed first. Only when none is, the engine leaves out the
-branches that wait at an outer join and completes the innermost join that is
-then ready: the one whose branches were started last. Where two joins have the
-same scope, or where it is not known, no join is completed by a guess. The run
-ends with an error that names what waits.
+branches that wait at a join which cannot complete without a branch that is
+here, and completes a join that is then ready. The graph of the steps decides
+which join is the inner one: a join that leads to another within one round of
+the workflow, without passing a step that every path to both goes through, is
+inner to it. Joins that do not lead to each other, such as the joins of two
+sibling forks, do not wait for each other. Only where each leads to the other,
+as in a loop, do the start numbers of the branches decide, and where those tie
+or are not known the run ends with an error that names what waits.
 
 A join without `Branches` takes the variables of every branch that arrived.
 Only the names listed in `Branches` are replaced by the variables of the
@@ -312,3 +316,7 @@ given when it loads: a parent before its branches, then by branch id. The parent
 of a branch are rebuilt from its parent id. Where a branch name was used again,
 this can fail to tell a branch from its parent, and a join that depends on it
 may end with the error above.
+
+A named branch that had already started other branches when such a checkpoint
+was saved has no parent id on them. Their parents are not known, and resuming
+is best effort: a join that depends on them may end with the error above.
