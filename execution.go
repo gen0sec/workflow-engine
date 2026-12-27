@@ -926,10 +926,11 @@ func (e *Execution) registerBranches(parentID string, fresh bool, with func(s *e
 			}
 		}
 		// The parent is read before any branch is registered: a branch can
-		// take the name of its parent.
+		// take the name of its parent. Registering replaces a state and never
+		// changes one, so the fields that are read stay as they are.
 		var parent *BranchState
 		if p := s.branchStates[parentID]; p != nil {
-			parent = p.Copy()
+			parent = &BranchState{ID: p.ID, Start: p.Start, Origins: p.Origins}
 		}
 		for _, br := range branches {
 			s.registerBranch(parent, fresh, br)
