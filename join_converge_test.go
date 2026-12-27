@@ -281,3 +281,34 @@ func TestPauseOfABranchThatWaitsAtAJoin(t *testing.T) {
 	require.Equal(t, ExecutionStatusCompleted, res.Status)
 	require.Equal(t, int32(1), j.after.Load())
 }
+
+// A branch made only to wait goes on after the join, also when the others, which
+// the join names, are there before it. Otherwise it would arrive once the join
+// is over and wait for ever, and the next round could not start it.
+func TestAJoinWaitsForABranchThatIsAboutToArrive(t *testing.T) {
+	for range 20 {
+		j := &joinRun{steps: []*Step{
+			{Name: "zero", Activity: "one", Store: "n", Next: []*Edge{{Step: "start"}}},
+			{Name: "start", Activity: "add", Parameters: map[string]any{"n": "${state.n}"}, Store: "n", Next: []*Edge{
+				{Step: "both", BranchName: "waits"}, {Step: "left", BranchName: "left"}, {Step: "right", BranchName: "right"},
+			}},
+			text("left", "say", "both"),
+			text("right", "say", "both"),
+			join("both", JoinConfig{Branches: []string{"left", "right"}}, "check"),
+			{Name: "check", Activity: "say", Parameters: map[string]any{"text": "x"}, Next: []*Edge{
+				{Step: "start", Condition: "state.n < 40"}, {Step: "after", Condition: "state.n >= 40"},
+			}},
+			after(),
+		}}
+		exec, res := j.execute(t, nil, "")
+		if res.Status != ExecutionStatusCompleted {
+			t.Fatalf("status %s: %v", res.Status, res.Error)
+		}
+		require.Equal(t, int32(1), j.after.Load())
+		for id, state := range exec.state.GetBranchStates() {
+			if state.Status != ExecutionStatusCompleted {
+				t.Fatalf("branch %s is %s", id, state.Status)
+			}
+		}
+	}
+}

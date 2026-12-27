@@ -1141,6 +1141,16 @@ func (e *Execution) joinReady(step *Step) bool {
 		return states[id] != nil && states[id].Status == ExecutionStatusCompleted && !states[id].Stale
 	}
 	count := step.Join.Count
+	if count == 0 {
+		// A branch that has only the join ahead of it is about to arrive. Without
+		// it another branch would go on, and it would wait here for ever.
+		for _, state := range states {
+			if state.CurrentStep == step.Name && state.Status != ExecutionStatusWaiting &&
+				state.Status != ExecutionStatusCompleted && state.Status != ExecutionStatusFailed {
+				return false
+			}
+		}
+	}
 
 	if named := step.Join.Branches; len(named) > 0 {
 		there := 0
