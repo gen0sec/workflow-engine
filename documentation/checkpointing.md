@@ -108,8 +108,8 @@ code path.
 A run that failed goes on at the step that failed, with the variables of
 that moment. Steps that finished do not run again. When the step had failed
 because its wait for a signal timed out, it waits again with a new deadline, for
-the same topic and time as before, also when the definition now has others. When
-the step is no longer in the workflow, `Execute` returns an error and changes
+the same topic and time as before, also when the definition now has others. An
+activity has to return or wrap `ErrWaitTimeout` for that. When the step is no longer in the workflow, `Execute` returns an error and changes
 nothing.
 
 ## What's in a checkpoint

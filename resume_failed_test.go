@@ -238,7 +238,7 @@ func TestAResumeAfterTheDeadlineTakesTheTimeoutRoute(t *testing.T) {
 			_, err := ctx.Wait("go", 100*time.Millisecond)
 			if errors.Is(err, ErrWaitTimeout) && !failed {
 				failed = true
-				return nil, errors.New("the fallback failed")
+				return nil, fmt.Errorf("the fallback failed: %w", context.DeadlineExceeded)
 			}
 			if errors.Is(err, ErrWaitTimeout) {
 				return "fallback", nil
