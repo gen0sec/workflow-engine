@@ -509,6 +509,7 @@ func (p *branch) Run(ctx context.Context) error {
 		p.currentStep = newBranchSpecs[0].Step
 		p.progressStep = p.currentStep.Name
 		p.progressVars = vars
+		p.progressJoined = p.Joined()
 	}
 }
 
