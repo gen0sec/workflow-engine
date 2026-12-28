@@ -2354,12 +2354,12 @@ func (e *Execution) resetFailedBranches() error {
 			}
 
 			// Reset branch state for resumption
-			branchState.Status = ExecutionStatusPending
-			branchState.ErrorMessage = ""
-			branchState.CurrentStep = currentStep.Name
-
-			// Recreate the execution branch
-			e.addActiveBranch(branchID, e.createBranchWithVariables(branchID, currentStep, branchState.Variables, branchState.Joined))
+			e.state.UpdateBranchState(branchID, func(state *BranchState) {
+				state.Status = ExecutionStatusPending
+				state.ErrorMessage = ""
+				state.EndTime = time.Time{}
+				state.CurrentStep = currentStep.Name
+			})
 
 			e.logger.Info("reset failed branch for resumption",
 				"branch_id", branchID,
