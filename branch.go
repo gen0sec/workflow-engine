@@ -1229,6 +1229,7 @@ func (p *branch) finishItem(result any) {
 		Results: append(p.each.Results, result),
 	}
 	p.progressVars = p.Variables()
+	p.progressJoined = p.Joined()
 	p.restoreAs(p.progressVars)
 }
 

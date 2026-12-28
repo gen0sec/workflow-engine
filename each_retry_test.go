@@ -408,3 +408,40 @@ func TestAPauseAfterAnEachStepLeavesNoItems(t *testing.T) {
 	require.Equal(t, "each", state.CurrentStep)
 	require.True(t, state.Each == nil, "the second pass begins with the first item")
 }
+
+// A value that an item stored stays when the run stops before the next item,
+// also under a name that the join of the round before wrote.
+func TestAResumeKeepsWhatAnItemStoredOverAJoin(t *testing.T) {
+	put := &Step{Name: "sa", Activity: "put", Each: &Each{Items: []any{"one", "two"}, As: "it"},
+		Parameters: map[string]any{"it": "${state.it}"}, Next: []*Edge{goTo("merge")}}
+	steps := append([]*Step{
+		{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo("fork")}},
+		fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+		put, fstep("sb", "", goTo("merge")), meet("merge", goTo("look"), "a", "b"),
+		{Name: "look", Activity: "look", Next: []*Edge{goTo("count")}}, fstep("end", ""),
+	}, again(2, "fork")...)
+	run := func(rig *crashRig, resume bool) (seen []string) {
+		reg := resumeRegistry()
+		reg.MustRegister(ActivityFunc("put", func(ctx Context, p map[string]any) (any, error) {
+			if p["it"] == "one" {
+				ctx.Set("b", map[string]any{"id": 7})
+			}
+			return nil, nil
+		}))
+		reg.MustRegister(ActivityFunc("look", func(ctx Context, _ map[string]any) (any, error) {
+			a, _ := ctx.Get("a")
+			id, _ := getNestedField(a.(map[string]any), "b.id")
+			seen = append(seen, fmt.Sprint(id))
+			return nil, nil
+		}))
+		noRunError(t, runPasses(t, reg, rig, resume, steps))
+		return seen
+	}
+	first := &crashRig{}
+	require.Equal(t, []string{"7", "7"}, run(first, false))
+	for i := range first.cps {
+		for _, id := range run(&crashRig{cps: first.cps, resume: i}, true) {
+			require.Equal(t, "7", id, fmt.Sprintf("checkpoint %d", i))
+		}
+	}
+}
