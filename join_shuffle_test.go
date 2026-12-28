@@ -21,7 +21,8 @@ type shuffleShape struct {
 	steps func() []*Step
 	// counts is how often each step ran. Steps not named here are joins.
 	counts map[string]int
-	// branches are the branches the output may be read from.
+	// branches are the branches the output may be read from. It is empty where
+	// a late branch can end after the one that went on to the end.
 	branches []string
 	// mayStall allows the clear "cannot complete" error after a resume from a
 	// checkpoint without start numbers, where a scope may be unknown.
@@ -59,8 +60,11 @@ func shuffleEnd() *Step {
 // shuffleRun runs steps, fresh or from the checkpoints of rig.
 func shuffleRun(t *testing.T, sh shuffleShape, steps []*Step, rig *crashRig, resume string) (*ExecutionResult, *finishRecorder, int32) {
 	t.Helper()
-	wf, err := New(Options{Name: "shuffle", Steps: steps,
-		Outputs: []*Output{{Name: "fin", Variable: "fin", Branches: sh.branches}}})
+	opts := Options{Name: "shuffle", Steps: steps}
+	if len(sh.branches) > 0 {
+		opts.Outputs = []*Output{{Name: "fin", Variable: "fin", Branches: sh.branches}}
+	}
+	wf, err := New(opts)
 	require.NoError(t, err)
 	var afters atomic.Int32
 	rec := &finishRecorder{}
@@ -75,6 +79,14 @@ func shuffleRun(t *testing.T, sh shuffleShape, steps []*Step, rig *crashRig, res
 	}
 	res, err := exec.Execute(ctx, with...)
 	require.NoError(t, err)
+	if len(sh.branches) == 0 {
+		res.Outputs = map[string]any{}
+		for _, b := range loadedCheckpoint(t, rig.cps[len(rig.cps)-1]).BranchStates {
+			if fin, ok := b.Variables["fin"]; ok {
+				res.Outputs["fin"] = fin
+			}
+		}
+	}
 	return res, rec, afters.Load()
 }
 
@@ -215,13 +227,12 @@ func shuffleShapes() []shuffleShape {
 		}
 	}
 	return []shuffleShape{
-		{name: "late branch of a count join", steps: late, branches: []string{"a", "b"},
+		{name: "late branch of a count join", steps: late,
 			counts: once("start", "a", "b", "after")},
-		{name: "inner join of a late branch", steps: lateInner, branches: []string{"a", "b", "a1", "a2"},
+		{name: "inner join of a late branch", steps: lateInner,
 			counts: once("start", "a", "b", "afork", "a1", "a2", "after")},
 		{name: "branches started before a count join went on", steps: startedEarlier,
-			branches: []string{"a", "b", "a1", "a2"},
-			counts:   once("start", "a", "b", "a1", "a2", "a1b", "a2b", "after")},
+			counts: once("start", "a", "b", "a1", "a2", "a1b", "a2b", "after")},
 		{name: "three named levels", steps: named3, branches: []string{"a", "b", "x", "y", "p", "q"},
 			counts: once("start", "a", "b", "af", "x", "y", "xf", "p", "q", "after")},
 		{name: "two unnamed levels in a loop", steps: shuffleNested(2, false), branches: unnamedBranches(),
