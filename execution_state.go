@@ -1,8 +1,11 @@
 package workflow
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -11,7 +14,30 @@ import (
 // BranchState tracks the state of an execution branch. This struct is designed to
 // be fully JSON serializable.
 type BranchState struct {
-	ID           string          `json:"id"`
+	// progressSeq is the newest move of the branch that was recorded. It is
+	// not saved: a resumed branch counts again from zero.
+	progressSeq int
+	ID          string `json:"id"`
+	// ParentID is the branch that started this one, empty for the first
+	// branch and in checkpoints from before the field existed.
+	ParentID string `json:"parent_id,omitempty"`
+	// Start numbers the start of this branch. A branch that goes on keeps its
+	// number; a name that starts again gets a new one. Zero means it is not
+	// known, as in checkpoints from before the field existed: nothing is then
+	// taken to have been started by this branch.
+	Start int `json:"start,omitempty"`
+	// ParentStart is the Start of the parent when this branch began.
+	ParentStart int `json:"parent_start,omitempty"`
+	// Origins maps the ids that a join names to the Start of the ancestor of
+	// this branch that had the id. A branch belongs to a named branch only
+	// while Origins holds the current Start of that name, so a name that
+	// started again does not own what an earlier start began.
+	Origins map[string]int `json:"origins,omitempty"`
+	// Forks maps the Start of each ancestor of this branch to the step at
+	// which that ancestor started the branch of this lineage. It is empty in
+	// checkpoints from before the field existed, and what needs it then goes
+	// without.
+	Forks        map[int]string  `json:"forks,omitempty"`
 	Status       ExecutionStatus `json:"status"`
 	CurrentStep  string          `json:"current_step"`
 	StartTime    time.Time       `json:"start_time,omitzero"`
@@ -46,14 +72,21 @@ type BranchState struct {
 	// history, the mismatch discards the stale entries so they do not
 	// leak into the next activity.
 	ActivityHistoryStep string `json:"activity_history_step,omitempty"`
+	// Stale marks a completed branch of an earlier round of a loop: the
+	// step that started it ran again and did not start it this time. Joins
+	// do not count it.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // JoinState tracks a branch waiting at a join step
 type JoinState struct {
 	StepName        string      `json:"step_name"`
-	WaitingBranchID string      `json:"waiting_branch_id"` // The single branch that's waiting
+	WaitingBranchID string      `json:"waiting_branch_id"` // The branch that arrived last
 	Config          *JoinConfig `json:"config"`
 	CreatedAt       time.Time   `json:"created_at"`
+	// Late names the branches that a join with a Count did not wait for. A
+	// branch in it ends when it arrives, so the steps after the join run once.
+	Late []string `json:"late,omitempty"`
 }
 
 // Copy returns a shallow copy of the branch state.
@@ -65,6 +98,12 @@ func (p *BranchState) Copy() *BranchState {
 	}
 	return &BranchState{
 		ID:                  p.ID,
+		ParentID:            p.ParentID,
+		Start:               p.Start,
+		ParentStart:         p.ParentStart,
+		Origins:             maps.Clone(p.Origins),
+		Forks:               maps.Clone(p.Forks),
+		progressSeq:         p.progressSeq,
 		Status:              p.Status,
 		CurrentStep:         p.CurrentStep,
 		StartTime:           p.StartTime,
@@ -77,6 +116,7 @@ func (p *BranchState) Copy() *BranchState {
 		PauseReason:         p.PauseReason,
 		ActivityHistory:     copyMap(p.ActivityHistory),
 		ActivityHistoryStep: p.ActivityHistoryStep,
+		Stale:               p.Stale,
 	}
 }
 
@@ -92,6 +132,11 @@ type executionState struct {
 	inputs       map[string]any
 	outputs      map[string]any
 	pathCounter  int
+	// startCounter numbers the starts of branches (see BranchState.Start).
+	startCounter int
+	// originNames are the ids that a join of the workflow names. Branches
+	// record the Start of their ancestors that have one of them.
+	originNames  map[string]bool
 	branchStates map[string]*BranchState
 	joinStates   map[string]*JoinState // stepName -> JoinState
 	mutex        sync.RWMutex
@@ -200,25 +245,50 @@ func (s *executionState) NextBranchID(baseID string) string {
 	return baseID + "-" + fmt.Sprintf("%d", s.pathCounter)
 }
 
-// GenerateBranchID creates a branch ID, using branchName if provided, otherwise generating a sequential ID
+// GenerateBranchID creates a branch ID, using branchName if provided, otherwise
+// generating a sequential ID. A name that a branch that has not completed
+// holds is refused.
 func (s *executionState) GenerateBranchID(parentID, branchName string) (string, error) {
+	branchID := s.NewBranchID(parentID, branchName)
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	if err := s.nameFree(branchID, branchName); err != nil {
+		return "", err
+	}
+	return branchID, nil
+}
+
+// NewBranchID returns the ID of a branch: its name if it has one, otherwise a
+// sequential ID. It changes no branch. The name is checked when the branch is
+// registered, at which time the branch that started it has ended.
+func (s *executionState) NewBranchID(parentID, branchName string) string {
+	if branchName != "" {
+		return branchName
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	var branchID string
-	if branchName != "" {
-		// Use the provided branch name as the ID
-		branchID = branchName
-		// Check for duplicate branch names
-		if _, exists := s.branchStates[branchID]; exists {
-			return "", fmt.Errorf("duplicate branch name: %q", branchName)
-		}
-	} else {
-		// Default to generating sequential IDs
-		s.pathCounter++
-		branchID = parentID + "-" + fmt.Sprintf("%d", s.pathCounter)
+	s.pathCounter++
+	return parentID + "-" + fmt.Sprintf("%d", s.pathCounter)
+}
+
+// nameFree reports an error if a named branch is taken. A loop can start a
+// named branch again once it has completed: the new one takes nothing over
+// from it.
+func (s *executionState) nameFree(branchID, branchName string) error {
+	if state, exists := s.branchStates[branchID]; branchName != "" && exists && state.Status != ExecutionStatusCompleted {
+		return fmt.Errorf("duplicate branch name: %q", branchName)
 	}
-	return branchID, nil
+	return nil
+}
+
+// apply runs fn with the state locked, so that everything fn changes becomes
+// visible at once, to a checkpoint too.
+func (s *executionState) apply(fn func(s *executionState)) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	fn(s)
 }
 
 // SetBranchState sets or updates a branch state
@@ -235,6 +305,30 @@ func (s *executionState) GetBranchStates() map[string]*BranchState {
 	defer s.mutex.RUnlock()
 
 	return copyBranchStates(s.branchStates)
+}
+
+// GetBranchStatesForJoins returns a snapshot of the branches that has what a
+// join check reads and leaves out the variables and step outputs, which are
+// the bulk of a state. It holds no map of the live state.
+func (s *executionState) GetBranchStatesForJoins() map[string]*BranchState {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+
+	out := make(map[string]*BranchState, len(s.branchStates))
+	for id, b := range s.branchStates {
+		out[id] = &BranchState{
+			ID:          b.ID,
+			ParentID:    b.ParentID,
+			Start:       b.Start,
+			ParentStart: b.ParentStart,
+			Origins:     maps.Clone(b.Origins),
+			Forks:       maps.Clone(b.Forks),
+			Status:      b.Status,
+			CurrentStep: b.CurrentStep,
+			Stale:       b.Stale,
+		}
+	}
+	return out
 }
 
 // UpdateBranchState applies an update function to a branch state
@@ -355,6 +449,10 @@ func (s *executionState) AddBranchToJoin(stepName, branchID string, config *Join
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	s.addBranchToJoin(stepName, branchID, config)
+}
+
+func (s *executionState) addBranchToJoin(stepName, branchID string, config *JoinConfig) {
 	// Create join state if it doesn't exist
 	if s.joinStates[stepName] == nil {
 		s.joinStates[stepName] = &JoinState{
@@ -369,52 +467,66 @@ func (s *executionState) AddBranchToJoin(stepName, branchID string, config *Join
 	}
 }
 
-// IsJoinReady checks if a join step is ready to proceed
-func (s *executionState) IsJoinReady(stepName string) bool {
+// MarkStaleBranches marks the completed branches that an earlier run of step
+// started and this one, which starts the given branches, did not.
+func (s *executionState) MarkStaleBranches(step *Step, started []branchSpec) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.markStaleBranches(step, started)
+}
+
+func (s *executionState) markStaleBranches(step *Step, started []branchSpec) {
+	for _, edge := range step.Next {
+		state := s.branchStates[edge.BranchName]
+		if edge.BranchName == "" || state == nil || state.Status != ExecutionStatusCompleted {
+			continue
+		}
+		if !slices.ContainsFunc(started, func(b branchSpec) bool { return b.Name == edge.BranchName }) {
+			state.Stale = true
+		}
+	}
+}
+
+// SetLateBranches records the branches that a completed join did not wait for.
+func (s *executionState) SetLateBranches(stepName string, late []string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.setLateBranches(stepName, late)
+}
+
+// isLate reports whether a join went on without the branch, which can still
+// arrive there.
+func (s *executionState) isLate(branchID string) bool {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
-
-	joinState := s.joinStates[stepName]
-	if joinState == nil {
-		return false
-	}
-
-	config := joinState.Config
-
-	// If specific branches are specified, check if all are completed (excluding the waiting branch)
-	if len(config.Branches) > 0 {
-		for _, requiredBranch := range config.Branches {
-			// Skip the branch that's currently waiting at the join
-			if requiredBranch == joinState.WaitingBranchID {
-				continue
-			}
-			branchState, exists := s.branchStates[requiredBranch]
-			if !exists || branchState.Status != ExecutionStatusCompleted {
-				return false
-			}
-		}
-		return true
-	}
-
-	// If count is specified, count completed branches (excluding the waiting branch)
-	if config.Count > 0 {
-		completedCount := 0
-		for branchID, branchState := range s.branchStates {
-			if branchID != joinState.WaitingBranchID && branchState.Status == ExecutionStatusCompleted {
-				completedCount++
-			}
-		}
-		return completedCount >= config.Count
-	}
-
-	// Default: wait for at least 2 branches to complete (minimum for a join)
-	completedCount := 0
-	for branchID, branchState := range s.branchStates {
-		if branchID != joinState.WaitingBranchID && branchState.Status == ExecutionStatusCompleted {
-			completedCount++
+	for _, js := range s.joinStates {
+		if slices.Contains(js.Late, branchID) {
+			return true
 		}
 	}
-	return completedCount >= 2
+	return false
+}
+
+// lateJoins returns the names of the joins that went on without the branch.
+func (s *executionState) lateJoins(branchID string) []string {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	var names []string
+	for name, js := range s.joinStates {
+		if slices.Contains(js.Late, branchID) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func (s *executionState) setLateBranches(stepName string, late []string) {
+	if joinState := s.joinStates[stepName]; joinState != nil {
+		joinState.WaitingBranchID = ""
+		joinState.Late = late
+	}
 }
 
 // GetJoinState returns a copy of the join state for a step
@@ -428,6 +540,7 @@ func (s *executionState) GetJoinState(stepName string) *JoinState {
 			WaitingBranchID: joinState.WaitingBranchID,
 			Config:          joinState.Config,
 			CreatedAt:       joinState.CreatedAt,
+			Late:            joinState.Late,
 		}
 	}
 	return nil
@@ -438,6 +551,10 @@ func (s *executionState) RemoveJoinState(stepName string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	s.removeJoinState(stepName)
+}
+
+func (s *executionState) removeJoinState(stepName string) {
 	delete(s.joinStates, stepName)
 }
 
@@ -453,6 +570,7 @@ func (s *executionState) GetAllJoinStates() map[string]*JoinState {
 			WaitingBranchID: joinState.WaitingBranchID,
 			Config:          joinState.Config,
 			CreatedAt:       joinState.CreatedAt,
+			Late:            joinState.Late,
 		}
 	}
 	return result
@@ -475,6 +593,7 @@ func (s *executionState) ToCheckpoint() *Checkpoint {
 		BranchStates:  copyBranchStates(s.branchStates),
 		JoinStates:    copyJoinStates(s.joinStates),
 		BranchCounter: s.pathCounter,
+		StartCounter:  s.startCounter,
 		StartTime:     s.startTime,
 		EndTime:       s.endTime,
 		CheckpointAt:  time.Now(),
@@ -502,6 +621,52 @@ func (s *executionState) FromCheckpoint(checkpoint *Checkpoint) {
 	}
 
 	s.pathCounter = checkpoint.BranchCounter
+	s.startCounter = checkpoint.StartCounter
+	// A checkpoint from before the start numbers has branches without one.
+	// They get one in a fixed order, a parent before its children, so that the
+	// forks after the load know their parent. The children learn their parent
+	// and their origins from the ids that the checkpoint holds.
+	var unnumbered []string
+	depth := map[string]int{}
+	for id, b := range s.branchStates {
+		if b.Start != 0 {
+			continue
+		}
+		unnumbered = append(unnumbered, id)
+		seen := map[string]bool{id: true}
+		for p := b.ParentID; p != "" && !seen[p] && s.branchStates[p] != nil; p = s.branchStates[p].ParentID {
+			seen[p] = true
+			depth[id]++
+		}
+	}
+	slices.SortFunc(unnumbered, func(a, b string) int {
+		return cmp.Or(cmp.Compare(depth[a], depth[b]), cmp.Compare(a, b))
+	})
+	for _, id := range unnumbered {
+		s.startCounter++
+		s.branchStates[id].Start = s.startCounter
+	}
+	for _, id := range unnumbered {
+		b := s.branchStates[id]
+		seen := map[string]bool{id: true}
+		for p := b.ParentID; p != "" && !seen[p]; {
+			seen[p] = true
+			parent := s.branchStates[p]
+			if parent == nil {
+				break
+			}
+			if b.ParentStart == 0 {
+				b.ParentStart = parent.Start
+			}
+			if b.Origins == nil {
+				b.Origins = map[string]int{}
+			}
+			if _, ok := b.Origins[p]; !ok {
+				b.Origins[p] = parent.Start
+			}
+			p = parent.ParentID
+		}
+	}
 	s.startTime = checkpoint.StartTime
 	s.endTime = checkpoint.EndTime
 	s.err = checkpoint.Error
@@ -534,6 +699,7 @@ func copyJoinStates(m map[string]*JoinState) map[string]*JoinState {
 			WaitingBranchID: v.WaitingBranchID,
 			Config:          v.Config,
 			CreatedAt:       v.CreatedAt,
+			Late:            v.Late,
 		}
 	}
 	return copy

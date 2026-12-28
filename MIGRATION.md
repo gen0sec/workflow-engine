@@ -258,3 +258,18 @@ Additive only — no breaking change. New convenience accessors on
 - Generic helper `workflow.OutputAs[T](r, key)`
 
 All accessors are nil-safe on the receiver.
+
+## 13. Joins
+
+- Several branches can lead into a join. One of them goes on after it and
+  the others end there. Before, they waited for each other until the
+  timeout.
+- A join without `Branches` and `Count` waits for every branch that can
+  still arrive. Before, it went on once two branches had completed.
+- The branch that goes on is the first arrived one in the order of
+  `Branches`, after any that the join does not name. Those are taken in the
+  order in which they started, not in which they arrived.
+- The branch that goes on keeps its own variables, also in named edges after
+  the join. Before, those got only the merged state.
+- Do not go back to an older version while branches wait at a join. See
+  [checkpointing](documentation/checkpointing.md).

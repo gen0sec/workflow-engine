@@ -110,6 +110,10 @@ type Checkpoint struct {
 	// allocate unique IDs.
 	BranchCounter int `json:"branch_counter"`
 
+	// StartCounter numbers the starts of branches. Persisted so that a
+	// resumed execution never gives a start number twice.
+	StartCounter int `json:"start_counter,omitempty"`
+
 	// Error is the terminal error message when Status is
 	// ExecutionStatusFailed. Empty otherwise.
 	Error string `json:"error,omitempty"`

@@ -111,7 +111,10 @@ consumers that prefer YAML, TOML, etc. wire that themselves. See
 Default is nil.
 
 `Output` fields: Name, Variable (state variable to extract), Branch
-(which branch to extract from, defaults to "main"), Description.
+(which branch to extract from, defaults to "main"), Branches (optional list
+of candidate branches: of those that exist, the one that finished last is
+used, and on a tie the later one in the list; Branch counts as one more
+candidate), Description.
 
 ## Steps
 
@@ -192,6 +195,10 @@ Next: []*workflow.Edge{
 JoinConfig fields: Branches (which branches to wait for), Count
 (number of branches to wait for; 0 = all), BranchMappings (where to
 store branch data using dot notation for both source and destination).
+Branches may lead into the join or end before it: both count as there. One
+arrived branch continues after the join, the others end. A join whose
+branches never come fails the execution. A loop may start a named branch
+again once it completed; a join counts only the branches of that round.
 
 ## Retry
 

@@ -116,9 +116,14 @@ variables from those branches into its own state:
 
 | Field | Description |
 |-------|-------------|
-| `Branches` | Names of branches to wait for |
-| `Count` | Number of branches to wait for (0 = all listed branches) |
+| `Branches` | Names of branches to wait for. Without it, the join waits for every branch that can still arrive |
+| `Count` | Number of branches to wait for (0 = all of them) |
 | `BranchMappings` | How to extract data from completed branches |
+
+One of the branches that arrived goes on after the join, and the others end
+there. It is the first one in the order of `Branches`, after any that the join
+does not name; those are taken in the order in which they started. When they
+were started by different branches, that order can depend on which was faster.
 
 ### BranchMappings
 
@@ -134,6 +139,53 @@ BranchMappings: map[string]string{
 
 The left side is `branchName.variableName` (source). The right side is the
 variable name in the joining branch (destination).
+
+A named branch may end by starting other branches that go on to the join. Then
+the join waits for all of them, and the named branch is represented by their
+variables. When several of them arrive, their variables are merged in the order
+of their start, then of their branch ids, and a later one replaces an earlier
+one where they share a name.
+
+A branch belongs to a name only for the start of that name that began it. A
+loop that starts the name again begins a new branch, and the join of the next
+round waits for that one, not for the branch of an earlier round or for a
+sibling that has the same name in another round.
+
+A branch that waits at another join does not hold up this join when that join
+needs a branch that is here, or on its way here.
+
+The order of the steps in the definition decides nothing. A join that is ready
+on its own is completed first. Only when none is, the engine leaves out the
+branches that wait at a join which cannot complete without a branch that is
+here, and completes a join that is then ready. The graph of the steps decides
+which join is the inner one: a join that leads to another within one round of
+the workflow, without passing a step that every path to both goes through, is
+inner to it. Joins that do not lead to each other, such as the joins of two
+sibling forks, do not wait for each other. Only where each leads to the other,
+as in a loop, do the start numbers of the branches decide, and where those tie
+or are not known the run ends with an error that names what waits.
+
+A step that comes before two joins does not make them wait for each other, as
+long as it lies on the way of the branches of both. The engine records the step
+at which a branch was forked. A checkpoint written before that was recorded
+loads, and the joins of its branches are ordered as above.
+
+**Known limit.** When an edge leads back into only one side of a fork, even one
+whose condition is never true, name the branches (`Branches`) of every join
+between that fork and the join that ends it, and of that join too. A join
+without them cannot always tell the branches of that side from the others. The
+run can then end with an error. When the outer join is the one without names, it
+can also complete too early, so that the steps after it run more than once.
+
+**Known limit.** When branches meet at a join, one of them goes on and the
+others end. A later join that names a branch that ended there does not wait for
+the one that went on. Give the edge after the first join a `BranchName`, and
+name that branch in the later join.
+
+A join without `Branches` takes the variables of every branch that arrived, and
+of every branch that ended before it, the one that forked included.
+Only the names listed in `Branches` are replaced by the variables of the
+branches they started. The branch that forked keeps its own data.
 
 ### Partial joins
 
@@ -153,6 +205,18 @@ Join: &workflow.JoinConfig{
 
 Variables from branches that haven't completed yet will not be available
 in the mappings.
+
+After the join completes, a branch that is still running is late. The branches
+that a late branch starts are late too. A late branch that arrives at the join
+ends there and does not run the steps after it. A join in a loop accepts
+the next round again.
+
+A branch that a named branch started before the join went on is late as well.
+A late branch stays late when the run resumes from a checkpoint, and when it
+arrives at an inner join, the branch that goes on from there is late too.
+A branch that arrives at a join clears the lateness only if the join could count
+it: a join with `Branches` that does not name the branch, or one of the branches
+it came from, does not count it, and the late branch is the one that goes on.
 
 ## Each loops (fan-out over a collection)
 
@@ -239,6 +303,17 @@ This workflow:
 5. The `Finalize` step combines the results.
 6. The workflow output is extracted from branch `final`.
 
+An output can name several branches with `Branches` when the value may sit
+in any of them, for example after a conditional fork:
+
+```go
+{Name: "result", Variable: "final_result", Branches: []string{"fast", "slow"}}
+```
+
+Of the listed branches that exist, the one that finished last is used. On a
+tie, the later one in the list wins. `Branch`, if also set, is one more
+candidate. The output fails if none of the branches exists.
+
 ## State isolation
 
 After branching, each branch has its own copy of all state variables.
@@ -254,3 +329,20 @@ conditions and makes the concurrency model straightforward.
 
 If you need data from parallel branches, you must join them. There is no
 way to read another branch's state directly.
+
+## Resuming
+
+A run resumes from its last checkpoint. If every branch in that checkpoint had
+completed, the run is finished and resuming does not run a step again. It ends
+the normal way: the callbacks run and the last checkpoint is saved as
+completed.
+
+A checkpoint that was saved by an older version has no start numbers. They are
+given when it loads: a parent before its branches, then by branch id. The parents
+of a branch are rebuilt from its parent id. Where a branch name was used again,
+this can fail to tell a branch from its parent, and a join that depends on it
+may end with the error above.
+
+A named branch that had already started other branches when such a checkpoint
+was saved has no parent id on them. Their parents are not known, and resuming
+is best effort: a join that depends on them may end with the error above.

@@ -75,11 +75,20 @@ type branchSpec struct {
 
 // branchSnapshot represents a snapshot of branch state for communication
 type branchSnapshot struct {
-	BranchID     string
-	Status       ExecutionStatus
-	StepName     string
-	StepOutput   any
-	NewBranches  []branchSpec
+	BranchID    string
+	Status      ExecutionStatus
+	StepName    string
+	StepOutput  any
+	NewBranches []branchSpec
+	// NextStep is the step the branch runs next and Variables a copy of its
+	// variables at that moment. A snapshot with Advance set carries only
+	// these two: the branch moved to another step without finishing one.
+	NextStep string
+	// Seq numbers the branch's moves. A snapshot older than the progress that
+	// the execution has recorded already must not move the branch back.
+	Seq          int
+	Variables    map[string]any
+	Advance      bool
 	Error        error
 	Timestamp    time.Time
 	StartTime    time.Time
@@ -114,12 +123,19 @@ type branch struct {
 	currentStep *Step
 	status      ExecutionStatus
 	stepOutputs map[string]any
-	startTime   time.Time
-	endTime     time.Time
-	state       *BranchLocalState
 
-	// Join coordination
-	resumeFromJoin chan struct{} // Channel to signal resumption from join
+	// progressStep and progressVars are the branch's next step and a copy
+	// of its variables taken at the moment it moved there. Only the branch
+	// goroutine touches them. A checkpoint written mid-step uses the pair,
+	// so a resume never sees a step with the variables of a later one.
+	progressStep string
+	progressVars map[string]any
+	progressSeq  int
+	// unrecorded names the steps whose output the state does not hold yet.
+	unrecorded []string
+	startTime  time.Time
+	endTime    time.Time
+	state      *BranchLocalState
 
 	// Pause coordination
 	pauseMu     sync.Mutex
@@ -158,7 +174,6 @@ func newBranch(id string, step *Step, opts branchOptions) *branch {
 		status:             ExecutionStatusPending,
 		stepOutputs:        make(map[string]any),
 		state:              state,
-		resumeFromJoin:     make(chan struct{}, 1), // Buffered channel for join resumption
 		signalStore:        opts.SignalStore,
 		executionID:        opts.ExecutionID,
 		initialWait:        opts.InitialWait,
@@ -221,10 +236,35 @@ func (p *branch) Variables() map[string]any {
 	return copyMap(p.state.variables)
 }
 
+// markProgress records the current step with a copy of the variables.
+func (p *branch) markProgress() map[string]any {
+	p.progressStep = p.currentStep.Name
+	p.progressVars = p.Variables()
+	p.progressSeq++
+	return p.progressVars
+}
+
+// advance reports a move to another step that finished no step: a catch
+// handler or a wait_signal timeout route.
+func (p *branch) advance() {
+	vars := p.markProgress()
+	p.updates <- branchSnapshot{
+		BranchID:  p.id,
+		Status:    p.status,
+		NextStep:  p.currentStep.Name,
+		Variables: vars,
+		Seq:       p.progressSeq,
+		Advance:   true,
+		StartTime: p.startTime,
+		Timestamp: time.Now(),
+	}
+}
+
 // Run executes the branch until completion or error
 func (p *branch) Run(ctx context.Context) error {
 	p.status = ExecutionStatusRunning
 	p.startTime = time.Now()
+	p.markProgress()
 
 	for {
 		// Check for context cancellation
@@ -243,7 +283,7 @@ func (p *branch) Run(ctx context.Context) error {
 		if paused, reason := p.checkPause(); paused {
 			p.status = ExecutionStatusPaused
 			p.endTime = time.Now()
-			p.updates <- branchSnapshot{
+			snapshot := branchSnapshot{
 				BranchID: p.id,
 				Status:   ExecutionStatusPaused,
 				StepName: p.currentStep.Name,
@@ -255,6 +295,14 @@ func (p *branch) Run(ctx context.Context) error {
 				EndTime:   p.endTime,
 				Timestamp: time.Now(),
 			}
+			// A pause step moved the branch on: the move and the pause are one
+			// message, so no checkpoint has the one without the other.
+			if p.progressStep != p.currentStep.Name {
+				snapshot.Variables = p.markProgress()
+				snapshot.NextStep = p.currentStep.Name
+				snapshot.Seq = p.progressSeq
+			}
+			p.updates <- snapshot
 			return nil
 		}
 
@@ -321,17 +369,18 @@ func (p *branch) Run(ctx context.Context) error {
 			return err
 		}
 
-		// Handle join completion - continue normal execution
-		if result == "join_completed" {
-			// The join completed and this branch was resumed
-			// Continue with normal execution flow (don't store output for join step)
-			continue
+		// The branch is parked at a join. The execution starts a new
+		// goroutine for it, at the step after the join, if it is the one
+		// that continues.
+		if result == joinParkedSentinel {
+			return nil
 		}
 
 		// Handle catch handler results specially
 		if result == catchErrorSentinel {
 			// Catch handler was executed, current step has been updated
 			// Continue with the new step without storing output or handling branching
+			p.advance()
 			continue
 		}
 
@@ -345,6 +394,7 @@ func (p *branch) Run(ctx context.Context) error {
 
 		// Store step output
 		p.stepOutputs[currentStep.Name] = result
+		p.unrecorded = append(p.unrecorded, currentStep.Name)
 
 		// Handle branch branching (state is now current)
 		newBranchSpecs, err := p.handleBranching(ctx)
@@ -382,12 +432,22 @@ func (p *branch) Run(ctx context.Context) error {
 			pathsToCreate = newBranchSpecs
 		}
 
+		nextStep := ""
+		if !isDone {
+			nextStep = newBranchSpecs[0].Step.Name
+		}
+		vars := p.Variables()
+		p.progressSeq++
+
 		p.updates <- branchSnapshot{
 			BranchID:    p.id,
 			Status:      p.status,
 			StepName:    currentStep.Name,
 			StepOutput:  result,
 			NewBranches: pathsToCreate,
+			NextStep:    nextStep,
+			Variables:   vars,
+			Seq:         p.progressSeq,
 			StartTime:   p.startTime,
 			EndTime:     p.endTime,
 			Timestamp:   time.Now(),
@@ -399,6 +459,8 @@ func (p *branch) Run(ctx context.Context) error {
 
 		// Continue with the single branch (only if it's unnamed)
 		p.currentStep = newBranchSpecs[0].Step
+		p.progressStep = p.currentStep.Name
+		p.progressVars = vars
 	}
 }
 
@@ -717,41 +779,30 @@ func (p *branch) handlePauseStep(ctx context.Context, step *Step) (any, error) {
 	return pauseStepSentinel, nil
 }
 
-// handleJoinStep handles execution of a join step
-func (p *branch) handleJoinStep(ctx context.Context, step *Step) (any, error) {
-	p.logger.Debug("handling join step", "step_name", step.Name, "join_config", step.Join)
+// joinParkedSentinel is returned by a join step once the branch has reported
+// that it is there.
+var joinParkedSentinel = &struct{ name string }{"join-parked"}
 
-	// Create join request with current branch state
-	joinRequest := &joinRequest{
-		StepName:    step.Name,
-		Config:      step.Join,
-		Variables:   p.Variables(),
-		StepOutputs: copyMap(p.stepOutputs),
-	}
-
-	// Send join request via branch snapshot
+// handleJoinStep reports the arrival of the branch at a join. The branch does
+// not block there: nothing of it runs until the join completes, so the
+// execution can suspend while another branch sleeps or waits for a signal.
+func (p *branch) handleJoinStep(_ context.Context, step *Step) (any, error) {
+	p.logger.Debug("branch arrived at join", "step_name", step.Name, "join_config", step.Join)
+	p.status = ExecutionStatusWaiting
 	p.updates <- branchSnapshot{
-		BranchID:    p.id,
-		Status:      ExecutionStatusWaiting, // Mark as waiting instead of running
-		StepName:    step.Name,
-		StepOutput:  nil, // No output yet
-		joinRequest: joinRequest,
-		StartTime:   p.startTime,
-		Timestamp:   time.Now(),
+		BranchID: p.id,
+		Status:   ExecutionStatusWaiting,
+		StepName: step.Name,
+		joinRequest: &joinRequest{
+			StepName:    step.Name,
+			Config:      step.Join,
+			Variables:   p.Variables(),
+			StepOutputs: copyMap(p.stepOutputs),
+		},
+		StartTime: p.startTime,
+		Timestamp: time.Now(),
 	}
-
-	p.logger.Debug("sent join request, waiting for other branches", "step_name", step.Name)
-
-	// Wait for the join to complete and this branch to be resumed
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-p.resumeFromJoin:
-		p.logger.Debug("resumed from join", "step_name", step.Name)
-		// The branch's variables have been updated with merged state by the execution
-		// Continue normally - the current step will be updated by the execution
-		return "join_completed", nil
-	}
+	return joinParkedSentinel, nil
 }
 
 // executeStepOnce executes a step once without retry logic

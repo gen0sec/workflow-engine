@@ -44,9 +44,11 @@ snapshot loop:
    converge), checkpointing, and failure propagation
 4. The loop exits when no active branches remain
 
-Join steps (`JoinConfig`) block a branch until specified branches complete, then
-merge state from the completed branches into the waiting branch via
-`BranchMappings`.
+Join steps (`JoinConfig`) park the branches that arrive until all expected ones
+arrived or ended, then merge their state via `BranchMappings` into one of the
+arrived branches, which goes on. A parked branch has no goroutine, so the
+execution can suspend while it waits. A loop may start a named branch again
+once it completed; joins do not count a branch of an earlier round.
 
 ## Concurrency Model
 
