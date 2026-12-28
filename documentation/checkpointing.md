@@ -169,9 +169,11 @@ process work that another worker has taken over.
 
 ## After a run has returned
 
-Once `Execute` returns, the engine saves nothing more. An activity that ignores
-the end of its context can still finish later. Its result is dropped, and a
-resume runs it again, so such an activity SHOULD be safe to repeat.
+Once `Execute` returns, the engine saves no more checkpoints. An activity that
+ignores the end of its context can still finish later. Its result does not
+reach the state of the run, and a resume runs it again, so such an activity
+SHOULD be safe to repeat. Its entry in the `ActivityLogger` and its update of
+the `StepProgressStore` are still written.
 
 ## Writing a custom checkpointer
 
@@ -223,6 +225,8 @@ func (p *PostgresCheckpointer) DeleteCheckpoint(ctx context.Context, executionID
 Key conventions:
 - `LoadCheckpoint` returns `(nil, nil)` when no checkpoint exists — not an error.
 - `SaveCheckpoint` should upsert (create or replace).
+- `SaveCheckpoint` MUST return when its context ends. `Execute` waits for a
+  save that is still running.
 - Use row-level locking or optimistic concurrency if multiple processes
   may write concurrently to the same execution's checkpoint.
 
