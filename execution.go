@@ -899,7 +899,7 @@ func outputBranch(out *Output, states map[string]*BranchState) (string, *BranchS
 // It does not wait for the branches to complete.
 func (e *Execution) runBranches(ctx context.Context, branches ...*branch) {
 	_ = e.registerBranches(startResume, "", "", nil, false, nil, branches...)
-	e.launchBranches(ctx, branches...)
+	e.launchBranches(ctx, true, branches...)
 }
 
 // startKind says why branches are registered. It decides what happens to the
@@ -1112,21 +1112,24 @@ func (s *executionState) registerBranch(parent *BranchState, at string, fresh bo
 	}).Copy()
 }
 
-// launchBranches starts registered branches in goroutines.
-func (e *Execution) launchBranches(ctx context.Context, branches ...*branch) {
+// launchBranches starts registered branches in goroutines. starting is false
+// for a branch that goes on after a join: its start was reported before.
+func (e *Execution) launchBranches(ctx context.Context, starting bool, branches ...*branch) {
 	for _, br := range branches {
 		e.addActiveBranch(br.ID(), br)
 
 		// Trigger branch start callback
-		e.executionCallbacks.BeforeBranchExecution(ctx, &BranchExecutionEvent{
-			ExecutionID:  e.state.ID(),
-			WorkflowName: e.workflow.Name(),
-			BranchID:     br.ID(),
-			Status:       ExecutionStatusRunning,
-			StartTime:    time.Now(),
-			CurrentStep:  br.CurrentStep().Name,
-			StepOutputs:  map[string]any{},
-		})
+		if starting {
+			e.executionCallbacks.BeforeBranchExecution(ctx, &BranchExecutionEvent{
+				ExecutionID:  e.state.ID(),
+				WorkflowName: e.workflow.Name(),
+				BranchID:     br.ID(),
+				Status:       ExecutionStatusRunning,
+				StartTime:    time.Now(),
+				CurrentStep:  br.CurrentStep().Name,
+				StepOutputs:  map[string]any{},
+			})
+		}
 
 		e.doneWg.Add(1)
 		go func(p *branch) {
@@ -1134,6 +1137,23 @@ func (e *Execution) launchBranches(ctx context.Context, branches ...*branch) {
 			p.Run(ctx)
 		}(br)
 	}
+}
+
+// reportJoinedBranch triggers the end callback of a branch that ended at a
+// join. state is what it had when it arrived there.
+func (e *Execution) reportJoinedBranch(ctx context.Context, state *BranchState) {
+	end := time.Now()
+	e.executionCallbacks.AfterBranchExecution(ctx, &BranchExecutionEvent{
+		ExecutionID:  e.state.ID(),
+		WorkflowName: e.workflow.Name(),
+		BranchID:     state.ID,
+		Status:       ExecutionStatusCompleted,
+		StartTime:    state.StartTime,
+		EndTime:      end,
+		Duration:     end.Sub(state.StartTime),
+		CurrentStep:  state.CurrentStep,
+		StepOutputs:  copyMap(state.StepOutputs),
+	})
 }
 
 // recordSnapshot applies a branch's snapshot to its state.
@@ -1321,7 +1341,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 		}
 	}
 
-	e.launchBranches(ctx, newBranches...)
+	e.launchBranches(ctx, true, newBranches...)
 
 	// A finished branch can be the last one that a join waits for. This comes
 	// after the start of the branches it forked into: they may arrive too.
@@ -1443,8 +1463,8 @@ func (e *Execution) processJoinRequest(ctx context.Context, snapshot branchSnaps
 	e.removeActiveBranch(snapshot.BranchID)
 
 	// Arriving and the join's record of it are saved together.
+	status := ExecutionStatusWaiting
 	e.state.apply(func(s *executionState) {
-		status := ExecutionStatusWaiting
 		if js := s.joinStates[stepName]; js != nil && slices.Contains(js.Late, snapshot.BranchID) {
 			status = ExecutionStatusCompleted // the join went on without it
 			// In a loop, the next branch of this name is not late.
@@ -1460,6 +1480,9 @@ func (e *Execution) processJoinRequest(ctx context.Context, snapshot branchSnaps
 			state.Wait = nil
 		}
 	})
+	if status == ExecutionStatusCompleted {
+		e.reportJoinedBranch(ctx, e.state.GetBranchStates()[snapshot.BranchID])
+	}
 	if err := e.checkAndResumeJoins(ctx); err != nil {
 		return err
 	}
@@ -1953,7 +1976,8 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step, block
 		}
 	}
 	merged := e.mergeJoinedBranchState(step, arrived, blocked)
-	variables := copyMap(e.state.GetBranchStates()[continuing].Variables)
+	before := e.state.GetBranchStates()
+	variables := copyMap(before[continuing].Variables)
 	if variables == nil {
 		variables = map[string]any{}
 	}
@@ -2007,7 +2031,12 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step, block
 	if err != nil {
 		return fmt.Errorf("failed to generate branch ID for joined branch: %w", err)
 	}
-	e.launchBranches(ctx, newBranches...)
+	for _, id := range arrived {
+		if fresh || id != continuing {
+			e.reportJoinedBranch(ctx, before[id])
+		}
+	}
+	e.launchBranches(ctx, fresh, newBranches...)
 	return nil
 }
 
