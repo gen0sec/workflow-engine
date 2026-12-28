@@ -199,6 +199,7 @@ v2, err := h.RecordOrReplay("wait2", func() (any, error) {
 - History is **scoped per step**. A key "work" in step A does not collide
   with the same key in step B.
 - History is **cleared** when the path advances past the activity's step.
+  A step that runs again in a loop starts with an empty one.
 
 ## Durable Sleep
 

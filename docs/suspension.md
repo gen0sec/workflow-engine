@@ -87,8 +87,9 @@ func myActivity(ctx workflow.Context, p Params) (any, error) {
 ```
 
 The `History` cache is per-step: it lives on `BranchState.ActivityHistory`
-and is cleared when the step advances past the activity. There is no
-cross-step leakage.
+and is cleared when the step advances past the activity. A step that
+runs again in a loop starts with an empty one. There is no cross-step
+leakage.
 
 ## Scheduling a resume from `WakeAt`
 

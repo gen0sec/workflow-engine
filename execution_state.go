@@ -82,6 +82,14 @@ type BranchState struct {
 	Stale bool `json:"stale,omitempty"`
 }
 
+// leaveStep drops what belongs to one pass of the step that the branch leaves:
+// no wait or history reaches the next pass.
+func (s *BranchState) leaveStep() {
+	s.Wait = nil
+	s.ActivityHistory = nil
+	s.ActivityHistoryStep = ""
+}
+
 // JoinState tracks a branch waiting at a join step
 type JoinState struct {
 	StepName        string      `json:"step_name"`

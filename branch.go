@@ -254,11 +254,19 @@ func (p *branch) Joined() map[string]*JoinedState {
 
 // markProgress records the current step with a copy of the variables.
 func (p *branch) markProgress() map[string]any {
+	if p.progressSeq > 0 {
+		p.leaveStep()
+	}
 	p.progressStep = p.currentStep.Name
 	p.progressVars = p.Variables()
 	p.progressJoined = p.Joined()
 	p.progressSeq++
 	return p.progressVars
+}
+
+// leaveStep drops what belongs to the pass of the step that the branch leaves.
+func (p *branch) leaveStep() {
+	p.initialWait = nil
 }
 
 // advance reports a move to another step that finished no step: a catch
@@ -457,6 +465,7 @@ func (p *branch) Run(ctx context.Context) error {
 		}
 		vars := p.Variables()
 		p.progressSeq++
+		p.leaveStep()
 
 		p.updates <- branchSnapshot{
 			BranchID:    p.id,
