@@ -186,6 +186,13 @@ of every branch that ended before it, the one that forked included.
 Only the names listed in `Branches` are replaced by the variables of the
 branches they started. The branch that forked keeps its own data.
 
+In a loop, a join replaces what it stored in the round before. The stored
+variables of a branch do not hold it a second time: after a join of `a` and `b`
+there is `state.a`, but no `state.a.a` with the round before. To keep a value of
+an earlier round, store it under a name of its own. What other
+joins stored earlier in the same round stays. A join without `Branches` stores each branch once, side by side:
+`state.x`, but not also `state.a.x`.
+
 ### Partial joins
 
 Set `Count` to join after a subset of branches complete:

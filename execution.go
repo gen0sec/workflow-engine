@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2174,6 +2175,11 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked
 		slices.Sort(joined)
 	}
 
+	strip := e.newStateStripper(step, states)
+	whole := func(id string) map[string]any {
+		return copyMap(strip.state(source(id)))
+	}
+
 	merged := make(map[string]any)
 	mapped := make(map[string]bool)
 	for mappingKey, destination := range step.Join.BranchMappings {
@@ -2183,17 +2189,251 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked
 		}
 		mapped[branchID] = true
 		if variableName == "" {
-			setNestedField(merged, destination, copyMap(source(branchID)))
+			setNestedField(merged, destination, whole(branchID))
 		} else if value, exists := getNestedField(source(branchID), variableName); exists {
 			setNestedField(merged, destination, value)
 		}
 	}
 	for _, branchID := range joined {
 		if there(branchID) && !mapped[branchID] {
-			setNestedField(merged, branchID, copyMap(source(branchID)))
+			setNestedField(merged, branchID, whole(branchID))
 		}
 	}
 	return merged
+}
+
+// stateStripper takes what a join in a loop stored in an earlier round out of
+// the variables of a branch, before the join stores them again. Without it the
+// state would double in each round.
+type stateStripper struct {
+	// keys are the keys under which the joins of the loop store all the
+	// variables of a branch.
+	keys []string
+	// keep holds the keys of this join, and of those that run after it in a
+	// round. The value says how often a key can lie inside what this join
+	// stores: once for each join that writes it earlier in the same round.
+	keep map[string]int
+	// done has the result for a map, so that maps which several states share
+	// are visited once and stay shared.
+	done map[strippedMap]map[string]any
+	// seen keeps the visited maps alive, as done knows them by their address.
+	seen []map[string]any
+}
+
+type strippedMap struct {
+	vars uintptr
+	keep string
+}
+
+// newStateStripper returns nil for a join that is not in a loop.
+func (e *Execution) newStateStripper(step *Step, states map[string]*BranchState) *stateStripper {
+	inLoop := func(other *Step) bool {
+		return slices.ContainsFunc(step.successors(), func(next string) bool { return e.canReach(next, other.Name) }) &&
+			slices.ContainsFunc(other.successors(), func(next string) bool { return e.canReach(next, step.Name) })
+	}
+	if !inLoop(step) {
+		return nil
+	}
+	keep := map[string]int{}
+	listed, all := e.wholeStateKeys(step)
+	for _, key := range listed {
+		keep[key] = 0
+	}
+	known := map[string]bool{}
+	earlier := map[string]bool{} // what the joins before this one in the round store
+	var later []string
+	for _, other := range e.workflow.Steps() {
+		if other.Join == nil || other == step || !inLoop(other) {
+			continue
+		}
+		keys, any := e.wholeStateKeys(other)
+		if !runsBefore(e.workflow, other.Name, step.Name, nil) {
+			later = append(later, keys...)
+			continue
+		}
+		for _, key := range listed {
+			if any && states[key] != nil || slices.Contains(keys, key) {
+				keep[key]++
+			}
+		}
+		for _, key := range keys {
+			earlier[key] = true
+		}
+		if any {
+			for id := range states {
+				known[id] = true
+			}
+		}
+	}
+	for _, key := range later {
+		if _, own := keep[key]; !own && !earlier[key] {
+			keep[key] = 0
+		}
+	}
+	if all {
+		// Every branch that ended is stored side by side, so none has to be
+		// inside another as well.
+		for id := range states {
+			keep[id] = 0
+		}
+	}
+	maps.Copy(known, earlier)
+	for key := range keep {
+		known[key] = true
+	}
+	return &stateStripper{
+		keys: slices.Sorted(maps.Keys(known)),
+		keep: keep,
+		done: map[strippedMap]map[string]any{},
+	}
+}
+
+// runsBefore reports whether step can lead to target in the same round of the
+// innermost loop that holds both. A round begins at the steps by which the loop
+// is entered. within limits the steps to look at, and nil stands for all.
+func runsBefore(wf *Workflow, step, target string, within map[string]bool) bool {
+	next := map[string][]string{}
+	previous := map[string][]string{}
+	for _, s := range wf.Steps() {
+		for _, to := range s.successors() {
+			if within == nil || within[to] {
+				next[s.Name] = append(next[s.Name], to)
+				if within == nil || within[s.Name] {
+					previous[to] = append(previous[to], s.Name)
+				}
+			}
+		}
+	}
+	after, before := reachedFrom(target, next), reachedFrom(target, previous)
+	loop := map[string]bool{}
+	for name := range after {
+		if before[name] {
+			loop[name] = true
+		}
+	}
+	if !loop[step] {
+		return slices.ContainsFunc(next[step], func(name string) bool { return name == target || before[name] })
+	}
+	inner := maps.Clone(loop)
+	delete(inner, wf.Start().Name)
+	for _, s := range wf.Steps() {
+		if !loop[s.Name] {
+			for _, to := range s.successors() {
+				delete(inner, to)
+			}
+		}
+	}
+	if !inner[target] || len(inner) == len(loop) {
+		return false
+	}
+	return runsBefore(wf, step, target, inner)
+}
+
+// reachedFrom returns the steps to which edges lead from start. start is one of
+// them only when it lies in a loop.
+func reachedFrom(start string, edges map[string][]string) map[string]bool {
+	seen := map[string]bool{}
+	todo := slices.Clone(edges[start])
+	for len(todo) > 0 {
+		name := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if !seen[name] {
+			seen[name] = true
+			todo = append(todo, edges[name]...)
+		}
+	}
+	return seen
+}
+
+// wholeStateKeys returns the keys that a join lists and under which it stores
+// all the variables of a branch. all is true for a join without Branches,
+// which stores each other branch under its id.
+func (e *Execution) wholeStateKeys(step *Step) (keys []string, all bool) {
+	mapped := map[string]bool{}
+	for mappingKey, destination := range step.Join.BranchMappings {
+		id, variable := e.parseBranchMapping(mappingKey)
+		mapped[id] = true
+		if variable == "" {
+			keys = append(keys, destination)
+		}
+	}
+	for _, id := range step.Join.Branches {
+		if !mapped[id] {
+			keys = append(keys, id)
+		}
+	}
+	return keys, len(step.Join.Branches) == 0
+}
+
+// state returns vars without the states of an earlier round. It does not
+// change vars, and returns it as it is when there is nothing to take out.
+func (s *stateStripper) state(vars map[string]any) map[string]any {
+	if s == nil {
+		return vars
+	}
+	return s.strip(vars, s.keep)
+}
+
+func (s *stateStripper) strip(vars map[string]any, keep map[string]int) map[string]any {
+	id := strippedMap{reflect.ValueOf(vars).Pointer(), fmt.Sprint(keep)}
+	if out, ok := s.done[id]; ok {
+		return out
+	}
+	s.seen = append(s.seen, vars)
+	out := vars
+	replace := func(key string, value map[string]any) {
+		if reflect.ValueOf(out).Pointer() == id.vars {
+			out = copyMap(vars)
+		}
+		replaceNestedField(out, key, value)
+	}
+	for _, key := range s.keys {
+		state, ok := storedState(out, key)
+		if !ok {
+			continue
+		}
+		inside := keep
+		if left, own := keep[key]; own && left == 0 {
+			replace(key, nil)
+			continue
+		} else if own {
+			inside = maps.Clone(keep)
+			inside[key]--
+		}
+		stripped := s.strip(state, inside)
+		if reflect.ValueOf(stripped).Pointer() != reflect.ValueOf(state).Pointer() {
+			replace(key, stripped)
+		}
+	}
+	s.done[id] = out
+	return out
+}
+
+func storedState(vars map[string]any, key string) (map[string]any, bool) {
+	value, ok := getNestedField(vars, key)
+	if !ok {
+		return nil, false
+	}
+	state, ok := value.(map[string]any)
+	return state, ok
+}
+
+// replaceNestedField replaces a field that exists, or removes it when value is
+// nil. It copies the maps on the way, which other states can share.
+func replaceNestedField(vars map[string]any, key string, value map[string]any) {
+	parts := strings.Split(key, ".")
+	for _, part := range parts[:len(parts)-1] {
+		next, _ := vars[part].(map[string]any)
+		next = copyMap(next)
+		vars[part] = next
+		vars = next
+	}
+	last := parts[len(parts)-1]
+	if value == nil {
+		delete(vars, last)
+		return
+	}
+	vars[last] = value
 }
 
 // joinNamesBranch reports whether the join lists id, in its branches or in a
