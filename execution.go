@@ -2429,11 +2429,14 @@ func (e *Execution) recordBranchProgress(branchID string) {
 	}
 	p.unrecorded = p.unrecorded[:0]
 	e.state.UpdateBranchState(branchID, func(state *BranchState) {
-		if state.CurrentStep != p.progressStep {
-			// A wait or history of the step that was left is not the new step's.
+		// A wait or history belongs to one pass of a step: a loop can come back
+		// to the same one. The first pass of a resumed branch, number 1, is the
+		// one that was saved.
+		newPass := p.progressSeq > max(state.progressSeq, 1)
+		if newPass || state.CurrentStep != p.progressStep {
 			state.Wait = nil
 		}
-		if state.ActivityHistoryStep != p.progressStep {
+		if newPass || state.ActivityHistoryStep != p.progressStep {
 			state.ActivityHistory = nil
 			state.ActivityHistoryStep = ""
 		}
@@ -2454,10 +2457,10 @@ func (e *Execution) executeActivity(ctx context.Context, stepName, branchID stri
 	// If this branch is being replayed from a wait-unwind checkpoint, pass
 	// the pending WaitState through so workflow.Wait can reuse the
 	// original deadline instead of restarting the clock. Also seed
-	// the activity history from the checkpointed BranchState — but
-	// only if it is owned by the current step. A step mismatch means
-	// the branch has advanced since the history was written (possibly
-	// racing ahead of the orchestrator's clear), so we start fresh.
+	// the activity history from the checkpointed BranchState. The branch
+	// can be ahead of the orchestrator, so its move to this step is
+	// recorded first: that clears what an earlier pass left.
+	e.recordBranchProgress(branchID)
 	var pendingWait *WaitState
 	var historySeed map[string]any
 	if ps, ok := e.state.GetBranchStates()[branchID]; ok && ps != nil {
