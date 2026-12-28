@@ -2344,8 +2344,12 @@ func (e *Execution) resetFailedBranches() error {
 			state.Status = ExecutionStatusPending
 			state.ErrorMessage = ""
 			state.EndTime = time.Time{}
-			// Its deadline belongs to the attempt that failed.
-			state.Wait = nil
+			// A wait that timed out would do so again at once.
+			if w := state.Wait; w != nil && w.Kind == WaitKindSignal && !w.WakeAt.IsZero() && !time.Now().Before(w.WakeAt) {
+				renewed := *w
+				renewed.WakeAt = time.Now().Add(w.Timeout)
+				state.Wait = &renewed
+			}
 			e.logger.Info("reset failed branch for resumption", "branch_id", branchID, "restart_step", state.CurrentStep)
 		})
 	}

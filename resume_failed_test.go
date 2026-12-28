@@ -178,12 +178,72 @@ func TestAResumeAfterATimeoutWaitsAgain(t *testing.T) {
 	time.Sleep(120 * time.Millisecond)
 	rig = newest(rig)
 	require.Equal(t, ExecutionStatusFailed, run(rig, true))
+	steps[1].WaitSignal.Topic = "another"
 	rig = newest(rig)
 	require.Equal(t, ExecutionStatusSuspended, run(rig, true))
 	require.NoError(t, signals.Send(t.Context(), "failed", "go", "yes"))
 	rig = newest(rig)
 	require.Equal(t, ExecutionStatusCompleted, run(rig, true))
 	require.Equal(t, map[string]int{"end": 1}, ranCounts(rig.done))
+}
+
+// failingStore is a signal store that fails on request.
+type failingStore struct {
+	SignalStore
+	fail bool
+}
+
+func (s *failingStore) Receive(ctx context.Context, executionID, topic string) (*Signal, error) {
+	if s.fail {
+		s.fail = false
+		return nil, errors.New("the store is down")
+	}
+	return s.SignalStore.Receive(ctx, executionID, topic)
+}
+
+// A wait that did not time out goes on where it was: with its deadline, and
+// with its topic also when the definition now gives another one.
+func TestAResumeKeepsAWaitThatDidNotTimeOut(t *testing.T) {
+	signals := &failingStore{SignalStore: NewMemorySignalStore()}
+	steps := []*Step{
+		{Name: "wait", WaitSignal: &WaitSignalConfig{Topic: "first", Timeout: time.Minute}, Next: []*Edge{goTo("end")}}, fstep("end", "")}
+	run := func(rig *crashRig, resume bool) (ExecutionStatus, *WaitState) {
+		res, err := strictRun(t, steps, resumeRegistry(), rig, resume, WithSignalStore(signals))
+		require.NoError(t, err)
+		return res.Status, loadedCheckpoint(t, rig.cps[len(rig.cps)-1]).BranchStates["main"].Wait
+	}
+	rig := &crashRig{}
+	status, before := run(rig, false)
+	require.Equal(t, ExecutionStatusSuspended, status)
+	signals.fail = true
+	rig = newest(rig)
+	status, _ = run(rig, true)
+	require.Equal(t, ExecutionStatusFailed, status)
+	steps[0].WaitSignal.Topic = "second"
+	rig = newest(rig)
+	status, after := run(rig, true)
+	require.Equal(t, ExecutionStatusSuspended, status)
+	require.Equal(t, "first", after.Topic)
+	require.True(t, after.WakeAt.Equal(before.WakeAt), "the deadline stays")
+}
+
+// A sleep that ended is not repeated when what follows it failed.
+func TestAResumeDoesNotRepeatASleepThatEnded(t *testing.T) {
+	steps := []*Step{{Name: "nap", Sleep: &SleepConfig{Duration: 50 * time.Millisecond},
+		Next: []*Edge{goToIf("end", "state.nope.x > 1")}}, fstep("end", "")}
+	run := func(rig *crashRig, resume bool) ExecutionStatus {
+		res, err := strictRun(t, steps, resumeRegistry(), rig, resume)
+		require.NoError(t, err)
+		return res.Status
+	}
+	rig := &crashRig{}
+	require.Equal(t, ExecutionStatusSuspended, run(rig, false))
+	time.Sleep(60 * time.Millisecond)
+	rig = newest(rig)
+	require.Equal(t, ExecutionStatusFailed, run(rig, true))
+	steps[0].Next[0].Condition = "true"
+	rig = newest(rig)
+	require.Equal(t, ExecutionStatusCompleted, run(rig, true))
 }
 
 // slowFailure gives the other branches time to save between the moment that a
