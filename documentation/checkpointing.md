@@ -105,6 +105,12 @@ variables, join state, and wait state. If no checkpoint exists for the
 given ID, the execution starts fresh — this makes resume-or-run a single
 code path.
 
+A run that failed goes on at the step that failed, with the variables of
+that moment. Steps that finished do not run again. When the step had failed
+because its wait timed out, it waits again with a new deadline. When the
+step is no longer in the workflow, `Execute` returns an error and changes
+nothing.
+
 ## What's in a checkpoint
 
 The `Checkpoint` struct captures everything needed to restore an execution:

@@ -10,13 +10,39 @@ import (
 	"github.com/deepnoodle-ai/workflow/internal/require"
 )
 
+// strictRig refuses a save whose context has ended, as a database does.
+type strictRig struct{ *crashRig }
+
+func (r strictRig) SaveCheckpoint(ctx context.Context, cp *Checkpoint) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.crashRig.SaveCheckpoint(ctx, cp)
+}
+
+func newest(r *crashRig) *crashRig { return &crashRig{cps: r.cps, resume: len(r.cps) - 1} }
+
+func strictRun(t *testing.T, steps []*Step, reg *ActivityRegistry, rig *crashRig, resume bool, more ...ExecutionOption) (*ExecutionResult, error) {
+	t.Helper()
+	wf, err := New(Options{Name: "failing", Steps: steps})
+	require.NoError(t, err)
+	opts := append([]ExecutionOption{WithScriptCompiler(newTestCompiler()), WithCheckpointer(strictRig{rig}),
+		WithActivityLogger(rig), WithExecutionID("failed")}, more...)
+	exec, err := NewExecution(wf, reg, opts...)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if resume {
+		return exec.Execute(ctx, ResumeFrom("failed"))
+	}
+	return exec.Execute(ctx)
+}
+
 // failingOnce runs steps with the activities of resumeRegistry, plus "flaky",
 // which fails the first time and then returns the variable "said".
 func failingOnce(t *testing.T, steps []*Step) (first *crashRig, run func(rig *crashRig, resume bool) *ExecutionResult) {
 	t.Helper()
 	failed := false
-	wf, err := New(Options{Name: "failing", Steps: steps})
-	require.NoError(t, err)
 	reg := resumeRegistry()
 	reg.MustRegister(ActivityFunc("flaky", func(ctx Context, _ map[string]any) (any, error) {
 		if !failed {
@@ -28,15 +54,7 @@ func failingOnce(t *testing.T, steps []*Step) (first *crashRig, run func(rig *cr
 		return said, nil
 	}))
 	run = func(rig *crashRig, resume bool) *ExecutionResult {
-		exec, err := NewExecution(wf, reg, WithScriptCompiler(newTestCompiler()), WithCheckpointer(rig), WithActivityLogger(rig))
-		require.NoError(t, err)
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		var opts []ExecuteOption
-		if resume {
-			opts = append(opts, ResumeFrom("failed"))
-		}
-		res, err := exec.Execute(ctx, opts...)
+		res, err := strictRun(t, steps, reg, rig, resume)
 		require.NoError(t, err)
 		return res
 	}
@@ -92,4 +110,122 @@ func TestAResumeOfAFailedRunGoesOnAtTheStepThatFailed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A step can fail before its activity runs. The run is then saved as failed
+// too, and the step before it does not run again.
+func TestAResumeAfterABadParameterDoesNotRepeatTheStepBefore(t *testing.T) {
+	steps := []*Step{fstep("one", "said", goTo("two")), fstep("two", "")}
+	good := steps[1].Parameters
+	steps[1].Parameters = map[string]any{"text": "${state.nope.x}"}
+	first := &crashRig{}
+	res, err := strictRun(t, steps, resumeRegistry(), first, false)
+	require.NoError(t, err)
+	require.Equal(t, ExecutionStatusFailed, res.Status)
+
+	steps[1].Parameters = good
+	second := newest(first)
+	res, err = strictRun(t, steps, resumeRegistry(), second, true)
+	require.NoError(t, err)
+	require.Equal(t, ExecutionStatusCompleted, res.Status)
+	require.Equal(t, map[string]int{"two": 1}, ranCounts(second.done))
+}
+
+// A resume does not guess where to go on when the failed step is gone.
+func TestAResumeRefusesWhenTheFailedStepIsGone(t *testing.T) {
+	shapes := map[string]struct {
+		branch string
+		steps  func(name string) []*Step
+	}{
+		"after a condition": {"main", func(name string) []*Step {
+			return []*Step{fstep("one", "", goTo("two")), fstep("two", "", goToIf("wrong", "false"), goToIf("three", "true")),
+				fstep("wrong", ""), fstep("three", "", goTo(name)),
+				{Name: name, Activity: "flaky", Next: []*Edge{goTo("end")}}, fstep("end", "")}
+		}},
+		"the first step of a branch": {"a", func(name string) []*Step {
+			return []*Step{fstep("one", "", goToAs(name, "a"), goToAs("sb", "b")), fstep("sb", "", goTo("m")),
+				{Name: name, Activity: "flaky", Next: []*Edge{goTo("m")}}, meet("m", goTo("end"), "a", "b"), fstep("end", "")}
+		}},
+	}
+	for name, sh := range shapes {
+		t.Run(name, func(t *testing.T) {
+			first, _ := failingOnce(t, sh.steps("old"))
+			second := newest(first)
+			reg := resumeRegistry()
+			reg.MustRegister(ActivityFunc("flaky", func(Context, map[string]any) (any, error) { return "ok", nil }))
+			_, err := strictRun(t, sh.steps("renamed"), reg, second, true)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), fmt.Sprintf("step %q not found in workflow for branch %s", "old", sh.branch))
+			require.Equal(t, 0, len(second.done))
+			require.Equal(t, len(first.cps), len(second.cps))
+		})
+	}
+}
+
+// The deadline of a wait that timed out does not end the next attempt too.
+func TestAResumeAfterATimeoutWaitsAgain(t *testing.T) {
+	signals := NewMemorySignalStore()
+	steps := []*Step{fstep("one", "", goTo("wait")),
+		{Name: "wait", WaitSignal: &WaitSignalConfig{Topic: "go", Timeout: 100 * time.Millisecond}, Next: []*Edge{goTo("end")}},
+		fstep("end", "")}
+	run := func(rig *crashRig, resume bool) ExecutionStatus {
+		res, err := strictRun(t, steps, resumeRegistry(), rig, resume, WithSignalStore(signals))
+		require.NoError(t, err)
+		return res.Status
+	}
+	rig := &crashRig{}
+	require.Equal(t, ExecutionStatusSuspended, run(rig, false))
+	time.Sleep(120 * time.Millisecond)
+	rig = newest(rig)
+	require.Equal(t, ExecutionStatusFailed, run(rig, true))
+	rig = newest(rig)
+	require.Equal(t, ExecutionStatusSuspended, run(rig, true))
+	require.NoError(t, signals.Send(t.Context(), "failed", "go", "yes"))
+	rig = newest(rig)
+	require.Equal(t, ExecutionStatusCompleted, run(rig, true))
+	require.Equal(t, map[string]int{"end": 1}, ranCounts(rig.done))
+}
+
+// slowFailure gives the other branches time to save between the moment that a
+// branch fails and the moment that the run ends.
+type slowFailure struct{ BaseExecutionCallbacks }
+
+func (slowFailure) AfterBranchExecution(_ context.Context, e *BranchExecutionEvent) {
+	if e.Error != nil {
+		time.Sleep(60 * time.Millisecond)
+	}
+}
+
+// A crash can leave a checkpoint of a running run in which a branch has failed.
+func TestAResumeRetriesAFailedBranchOfARunningRun(t *testing.T) {
+	failed := false
+	reg := resumeRegistry()
+	reg.MustRegister(ActivityFunc("flaky", func(Context, map[string]any) (any, error) {
+		if !failed {
+			failed = true
+			time.Sleep(10 * time.Millisecond)
+			return nil, errors.New("boom")
+		}
+		return "ok", nil
+	}))
+	steps := []*Step{fstep("one", "", goToAs("flaky", "a"), goToAs("sb", "b")), flaky(goTo("m")),
+		lasting(35, fstep("sb", "", goTo("m"))), meet("m", goTo("end"), "a", "b"), fstep("end", "")}
+	first := &crashRig{}
+	_, err := strictRun(t, steps, reg, first, false, WithExecutionCallbacks(&slowFailure{}))
+	require.NoError(t, err)
+	mixed := 0
+	for i := range first.cps {
+		second := &crashRig{cps: first.cps, resume: i}
+		cp, err := second.LoadCheckpoint(t.Context(), "")
+		require.NoError(t, err)
+		if a := cp.BranchStates["a"]; a != nil && a.Status == ExecutionStatusFailed && cp.Status == ExecutionStatusRunning {
+			mixed++
+		}
+		res, err := strictRun(t, steps, reg, second, true)
+		require.NoError(t, err)
+		noRunError(t, res)
+		require.Equal(t, ExecutionStatusCompleted, res.Status, fmt.Sprintf("after checkpoint %d", i))
+		require.Equal(t, 1, ranCounts(second.done)["end"])
+	}
+	require.True(t, mixed > 0, "no checkpoint with a failed branch in a running run")
 }
