@@ -509,6 +509,7 @@ func (p *branch) Run(ctx context.Context) error {
 		p.currentStep = newBranchSpecs[0].Step
 		p.progressStep = p.currentStep.Name
 		p.progressVars = vars
+		p.progressJoined = p.Joined()
 	}
 }
 
@@ -1229,6 +1230,7 @@ func (p *branch) finishItem(result any) {
 		Results: append(p.each.Results, result),
 	}
 	p.progressVars = p.Variables()
+	p.progressJoined = p.Joined()
 	p.restoreAs(p.progressVars)
 }
 
