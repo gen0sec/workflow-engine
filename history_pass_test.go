@@ -110,3 +110,75 @@ func TestAResumeKeepsTheHistoryOfTheSamePass(t *testing.T) {
 		}
 	}
 }
+
+// runWaits runs steps in the run "waits" and returns its newest saved state.
+func runWaits(t *testing.T, reg *ActivityRegistry, rig *crashRig, signals SignalStore, resume bool, steps []*Step) (*ExecutionResult, *BranchState) {
+	t.Helper()
+	wf, err := New(Options{Name: "waits", Steps: steps})
+	require.NoError(t, err)
+	exec, err := NewExecution(wf, reg, WithScriptCompiler(newTestCompiler()), WithCheckpointer(rig),
+		WithSignalStore(signals), WithExecutionID("waits"))
+	require.NoError(t, err)
+	var opts []ExecuteOption
+	if resume {
+		rig.resume = len(rig.cps) - 1
+		opts = append(opts, ResumeFrom("waits"))
+	}
+	res, err := exec.Execute(t.Context(), opts...)
+	require.NoError(t, err)
+	return res, loadedCheckpoint(t, rig.cps[len(rig.cps)-1]).BranchStates["main"]
+}
+
+func waitRegistry() *ActivityRegistry {
+	reg := resumeRegistry()
+	reg.MustRegister(ActivityFunc("ask", func(ctx Context, p map[string]any) (any, error) {
+		return ctx.Wait(fmt.Sprint(p["topic"]), time.Minute)
+	}))
+	return reg
+}
+
+// Each pass of a step in a loop waits from the time that it began.
+func TestAStepThatRunsAgainWaitsFromTheStart(t *testing.T) {
+	steps := []*Step{{Name: "ask", Activity: "ask", Store: "said", Parameters: map[string]any{"topic": "go"},
+		Next: []*Edge{goToIf("ask", `state.said == "again"`), goToIf("end", `state.said != "again"`)}}, fstep("end", "")}
+	rig, reg, signals := &crashRig{}, waitRegistry(), NewMemorySignalStore()
+	res, first := runWaits(t, reg, rig, signals, false, steps)
+	require.Equal(t, ExecutionStatusSuspended, res.Status)
+	require.NoError(t, signals.Send(t.Context(), "waits", "go", "again"))
+	res, second := runWaits(t, reg, rig, signals, true, steps)
+	require.Equal(t, ExecutionStatusSuspended, res.Status)
+	require.True(t, second.Wait.WakeAt.After(first.Wait.WakeAt), "the second pass has a deadline of its own")
+}
+
+// The wait of an activity ends with its step. A later step has its own.
+func TestTheWaitOfAnActivityDoesNotReachALaterStep(t *testing.T) {
+	later := map[string]*Step{
+		"a signal":               {Name: "later", WaitSignal: &WaitSignalConfig{Topic: "second", Timeout: time.Hour}},
+		"a signal after a catch": {Name: "later", WaitSignal: &WaitSignalConfig{Topic: "second", Timeout: time.Hour}},
+	}
+	for name, step := range later {
+		t.Run(name, func(t *testing.T) {
+			ask := &Step{Name: "ask", Activity: "ask", Parameters: map[string]any{"topic": "first"}, Next: []*Edge{goTo("later")}}
+			reg := waitRegistry()
+			if name == "a signal after a catch" {
+				reg.MustRegister(ActivityFunc("refuse", func(ctx Context, _ map[string]any) (any, error) {
+					if _, err := ctx.Wait("first", time.Minute); err != nil {
+						return nil, err
+					}
+					return nil, errors.New("refused")
+				}))
+				ask.Activity, ask.Next = "refuse", []*Edge{goTo("end")}
+				ask.Catch = []*CatchConfig{{ErrorEquals: []string{ErrorTypeAll}, Next: "later"}}
+			}
+			steps := []*Step{ask, step, fstep("end", "")}
+			rig, signals := &crashRig{}, NewMemorySignalStore()
+			res, _ := runWaits(t, reg, rig, signals, false, steps)
+			require.Equal(t, ExecutionStatusSuspended, res.Status)
+			require.NoError(t, signals.Send(t.Context(), "waits", "first", "yes"))
+			res, state := runWaits(t, reg, rig, signals, true, steps)
+			require.Equal(t, ExecutionStatusSuspended, res.Status)
+			require.Equal(t, "second", state.Wait.Topic)
+			require.True(t, time.Until(state.Wait.WakeAt) > 30*time.Minute, "the later step has a deadline of its own")
+		})
+	}
+}

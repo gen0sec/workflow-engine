@@ -1244,14 +1244,7 @@ func recordSnapshot(state *BranchState, snapshot branchSnapshot) {
 		return
 	}
 	state.progressSeq = snapshot.Seq
-	// Advancing past a wait clears any pending wait state on the branch.
-	state.Wait = nil
-	// Advancing past a step clears the activity history: no
-	// cross-step leakage per FR-16. The step-name scope check in
-	// executeActivity is the primary correctness guarantee; this
-	// clear keeps checkpoints from accumulating stale history.
-	state.ActivityHistory = nil
-	state.ActivityHistoryStep = ""
+	state.leaveStep()
 
 	// The next step comes with the variables the branch had when it
 	// moved there, so the two never come from different moments.
@@ -1340,9 +1333,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			if snapshot.Seq > state.progressSeq {
 				// The pause came with a move to another step.
 				state.progressSeq = snapshot.Seq
-				state.Wait = nil
-				state.ActivityHistory = nil
-				state.ActivityHistoryStep = ""
+				state.leaveStep()
 				state.Variables = snapshot.Variables
 				state.Joined = snapshot.Joined
 			} else if activeBranch, exists := e.getActiveBranch(snapshot.BranchID); exists {
@@ -1373,9 +1364,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			state.Variables = snapshot.Variables
 			state.Joined = snapshot.Joined
 			// The step that was left took its wait and history with it.
-			state.Wait = nil
-			state.ActivityHistory = nil
-			state.ActivityHistoryStep = ""
+			state.leaveStep()
 		})
 		return nil
 	}

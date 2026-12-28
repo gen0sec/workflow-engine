@@ -832,6 +832,7 @@ func (a *AgentActivity) Execute(ctx workflow.Context, params map[string]any) (an
 - History is scoped per-step. Writing "work" in step A does not leak
   into a RecordOrReplay("work", …) call in step B.
 - History is cleared when the path advances past the activity's step.
+  A step that runs again in a loop starts with an empty one.
 
 ### SuspensionInfo — scheduling a resume
 
