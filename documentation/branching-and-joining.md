@@ -121,7 +121,9 @@ variables from those branches into its own state:
 | `BranchMappings` | How to extract data from completed branches |
 
 One of the branches that arrived goes on after the join, and the others end
-there. Which one it is does not depend on which was faster.
+there. It is the first one in the order of `Branches`, after any that the join
+does not name; those are taken in the order in which they started. When they
+were started by different branches, that order can depend on which was faster.
 
 ### BranchMappings
 
