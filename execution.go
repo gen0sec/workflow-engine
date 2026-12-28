@@ -1121,6 +1121,7 @@ func (s *executionState) registerBranch(parent *BranchState, at string, fresh bo
 		pauseReason         string
 		activityHistory     map[string]any
 		activityHistoryStep string
+		each                *EachState
 		parentID            string
 		start, parentStart  int
 		origins             map[string]int
@@ -1135,6 +1136,7 @@ func (s *executionState) registerBranch(parent *BranchState, at string, fresh bo
 		pauseReason = existing.PauseReason
 		activityHistory = existing.ActivityHistory
 		activityHistoryStep = existing.ActivityHistoryStep
+		each = existing.Each
 	} else {
 		s.startCounter++
 		start = s.startCounter
@@ -1184,6 +1186,7 @@ func (s *executionState) registerBranch(parent *BranchState, at string, fresh bo
 		PauseReason:         pauseReason,
 		ActivityHistory:     activityHistory,
 		ActivityHistoryStep: activityHistoryStep,
+		Each:                each,
 	}).Copy()
 }
 
@@ -2399,6 +2402,7 @@ func (e *Execution) newBranchWith(id string, step *Step, variables map[string]an
 		// called.
 		opts.InitialPauseRequested = ps.PauseRequested
 		opts.InitialPauseReason = ps.PauseReason
+		opts.InitialEach = ps.Each
 	}
 	return newBranch(id, step, opts)
 }
@@ -2422,13 +2426,16 @@ func (e *Execution) recordBranchProgress(branchID string) {
 		// to the same one. The first pass of a resumed branch, number 1, is the
 		// one that was saved.
 		newPass := p.progressSeq > max(state.progressSeq, 1)
-		if newPass || state.CurrentStep != p.progressStep {
+		// In an Each block they belong to one item of the pass.
+		nextItem := p.each != nil && state.Each != nil && len(p.each.Results) > len(state.Each.Results)
+		if newPass || nextItem || state.CurrentStep != p.progressStep {
 			state.Wait = nil
 		}
-		if newPass || state.ActivityHistoryStep != p.progressStep {
+		if newPass || nextItem || state.ActivityHistoryStep != p.progressStep {
 			state.ActivityHistory = nil
 			state.ActivityHistoryStep = ""
 		}
+		state.Each = p.each
 		if p.progressSeq > state.progressSeq {
 			state.progressSeq = p.progressSeq
 		}
@@ -2562,6 +2569,10 @@ func (e *Execution) executeActivity(ctx context.Context, stepName, branchID stri
 	// Checkpoint after activity execution. The branch's own record is
 	// brought up to the step it is in, with the variables it had when it
 	// began that step: a resume then repeats this activity, never skips it.
+	// An item of an Each block that finished is done, and is not repeated.
+	if p, ok := e.getActiveBranch(branchID); ok && err == nil {
+		p.finishItem(result)
+	}
 	e.recordBranchProgress(branchID)
 	if checkpointErr := e.saveCheckpoint(ctx); errors.Is(checkpointErr, errRunReturned) {
 		e.logger.Warn("activity finished after the run returned", "step_name", stepName, "branch_id", branchID)

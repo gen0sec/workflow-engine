@@ -15,8 +15,8 @@ type Checkpointer interface {
 }
 ```
 
-The engine calls `SaveCheckpoint` after each step completes and when
-branches suspend. `LoadCheckpoint` is called when resuming with
+The engine calls `SaveCheckpoint` after each step completes, after each item of
+an `Each` block, and when branches suspend. `LoadCheckpoint` is called when resuming with
 `ResumeFrom`. `DeleteCheckpoint` is available for cleanup but the engine
 does not call it automatically.
 
