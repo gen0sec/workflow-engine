@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,6 +11,18 @@ import (
 	"sync"
 	"time"
 )
+
+// EachState is the progress of one pass of a step with an Each block. It is
+// replaced as a whole and never changed.
+type EachState struct {
+	// Step is the name of the step.
+	Step string `json:"step"`
+	// Items are the items as the pass began with them, as JSON. It is empty
+	// when JSON cannot hold them.
+	Items json.RawMessage `json:"items,omitempty"`
+	// Results holds the result of each item that finished, in order.
+	Results []any `json:"results"`
+}
 
 // BranchState tracks the state of an execution branch. This struct is designed to
 // be fully JSON serializable.
@@ -76,6 +89,10 @@ type BranchState struct {
 	// history, the mismatch discards the stale entries so they do not
 	// leak into the next activity.
 	ActivityHistoryStep string `json:"activity_history_step,omitempty"`
+	// Each is how far the branch got in a step with an Each block. It is nil
+	// in any other step, and in checkpoints from before the field existed:
+	// such a step begins with its first item.
+	Each *EachState `json:"each,omitempty"`
 	// Stale marks a completed branch of an earlier round of a loop: the
 	// step that started it ran again and did not start it this time. Joins
 	// do not count it.
@@ -83,11 +100,12 @@ type BranchState struct {
 }
 
 // leaveStep drops what belongs to one pass of the step that the branch leaves:
-// no wait or history reaches the next pass.
+// no wait, history or item reaches the next pass.
 func (s *BranchState) leaveStep() {
 	s.Wait = nil
 	s.ActivityHistory = nil
 	s.ActivityHistoryStep = ""
+	s.Each = nil
 }
 
 // JoinState tracks a branch waiting at a join step
@@ -129,6 +147,7 @@ func (p *BranchState) Copy() *BranchState {
 		PauseReason:         p.PauseReason,
 		ActivityHistory:     copyMap(p.ActivityHistory),
 		ActivityHistoryStep: p.ActivityHistoryStep,
+		Each:                p.Each,
 		Stale:               p.Stale,
 	}
 }

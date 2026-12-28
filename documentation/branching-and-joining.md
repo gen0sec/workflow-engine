@@ -235,10 +235,10 @@ A branch that arrives at a join clears the lateness only if the join could count
 it: a join with `Branches` that does not name the branch, or one of the branches
 it came from, does not count it, and the late branch is the one that goes on.
 
-## Each loops (fan-out over a collection)
+## Each loops
 
-The `Each` field on a step iterates over a collection, creating a sub-branch
-for each item:
+The `Each` field on a step runs its activity once for each item of a
+collection, one after the other, in the same branch:
 
 ```go
 {
@@ -253,10 +253,19 @@ for each item:
 }
 ```
 
-For each element in the evaluated `Items`:
-1. A fresh sub-branch is created with a copy of the parent's state.
-2. The current element is set as the variable named by `As`.
-3. The activity executes with access to that variable.
+`Items` is evaluated when the step begins. For each element:
+1. The current element is set as the variable named by `As`.
+2. The activity executes with access to that variable.
+
+A checkpoint follows each item. A retry and a resume go on with the first item
+that did not finish, and with the same list. A resume evaluates `Items` again,
+but only to give the items that are still the same their Go types back. A list
+that JSON cannot hold is not saved: the resume then takes the new list, and
+skips as many items as had finished. An activity MUST NOT change a result after it returned it,
+because a checkpoint can be written at any time.
+
+Each item has its own `Context.History` and its own wait. When the step runs again, as in a loop or
+after a catch, it begins with a new list and its first item.
 
 `Items` can be a slice, array, map, or scalar. The `script.EachValue`
 helper handles the conversion internally. Maps iterate over values.

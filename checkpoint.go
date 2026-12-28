@@ -56,6 +56,9 @@ const CheckpointSchemaVersion = 1
 //     per-step replay cache used by Context.History. Without it,
 //     activities re-execute side effects on every wait-unwind
 //     replay.
+//   - BranchState.Each — the items and results of a step with an
+//     Each block. Without it, a resume repeats the items that
+//     finished.
 //
 // All other fields are advisory or recoverable from the workflow
 // definition.

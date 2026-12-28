@@ -15,8 +15,8 @@ type Checkpointer interface {
 }
 ```
 
-The engine calls `SaveCheckpoint` after each step completes and when
-branches suspend. `LoadCheckpoint` is called when resuming with
+The engine calls `SaveCheckpoint` after each step completes, after each item of
+an `Each` block, and when branches suspend. `LoadCheckpoint` is called when resuming with
 `ResumeFrom`. `DeleteCheckpoint` is available for cleanup but the engine
 does not call it automatically.
 
@@ -124,7 +124,7 @@ The `Checkpoint` struct captures everything needed to restore an execution:
 | `Status` | Current execution status |
 | `Inputs` | Original workflow inputs |
 | `Outputs` | Computed outputs (populated on completion) |
-| `BranchStates` | Per-branch state: variables, current step, wait state, activity history, and which branch started it at which step |
+| `BranchStates` | Per-branch state: variables, current step, wait state, activity history, which branch started it at which step, and which items of an `Each` block finished |
 | `JoinStates` | Which branches have arrived at each join point, and which come too late for it |
 | `StartCounter` | Numbers the starts of branches, so that a name that starts again is told apart |
 | `StartedAt` / `FinishedAt` | Timing metadata |
@@ -137,7 +137,9 @@ Checkpoints are serialized as JSON. The `SchemaVersion` field
 A newer version loads the checkpoints of an older one. The other way is not
 safe for a run in which branches wait at a join. Older versions let only one
 branch wait there, so such a run waits until its timeout. They also ignore
-which branches come too late for a join. The `SchemaVersion` is the same, so
+which branches come too late for a join. A run in the middle of an `Each` block
+is not safe either: an older version begins with the first item again, with the
+variables that the finished items left. The `SchemaVersion` is the same, so
 the older version loads the checkpoint without an error. Let these runs end
 before you go back, or start them again.
 

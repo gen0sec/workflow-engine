@@ -278,3 +278,12 @@ All accessors are nil-safe on the receiver.
   ignores it.
 - Do not go back to an older version while branches wait at a join. See
   [checkpointing](documentation/checkpointing.md).
+
+## 14. Each blocks
+
+- A retry and a resume go on with the first item that did not finish. Before,
+  they repeated every item.
+- `Items` is evaluated once per pass of the step, not again for a retry. A resume
+  keeps the list of the pass.
+- Each item has its own `Context.History`. Before, a later item got the values
+  that the first one recorded.
