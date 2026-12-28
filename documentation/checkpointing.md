@@ -117,12 +117,22 @@ The `Checkpoint` struct captures everything needed to restore an execution:
 | `Status` | Current execution status |
 | `Inputs` | Original workflow inputs |
 | `Outputs` | Computed outputs (populated on completion) |
-| `BranchStates` | Per-branch state: variables, current step, wait state, activity history |
-| `JoinStates` | Which branches have arrived at each join point |
+| `BranchStates` | Per-branch state: variables, current step, wait state, activity history, and which branch started it at which step |
+| `JoinStates` | Which branches have arrived at each join point, and which come too late for it |
+| `StartCounter` | Numbers the starts of branches, so that a name that starts again is told apart |
 | `StartedAt` / `FinishedAt` | Timing metadata |
 
 Checkpoints are serialized as JSON. The `SchemaVersion` field
 (currently `1`) ensures old checkpoints can be detected and handled.
+
+### Going back to an older version of the library
+
+A newer version loads the checkpoints of an older one. The other way is not
+safe for a run in which branches wait at a join. Older versions let only one
+branch wait there, so such a run waits until its timeout. They also ignore
+which branches come too late for a join. The `SchemaVersion` is the same, so
+the older version loads the checkpoint without an error. Let these runs end
+before you go back, or start them again.
 
 ## Fenced checkpointing
 

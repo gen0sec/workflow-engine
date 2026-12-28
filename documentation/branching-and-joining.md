@@ -116,9 +116,12 @@ variables from those branches into its own state:
 
 | Field | Description |
 |-------|-------------|
-| `Branches` | Names of branches to wait for |
-| `Count` | Number of branches to wait for (0 = all listed branches) |
+| `Branches` | Names of branches to wait for. Without it, the join waits for every branch that can still arrive |
+| `Count` | Number of branches to wait for (0 = all of them) |
 | `BranchMappings` | How to extract data from completed branches |
+
+One of the branches that arrived goes on after the join, and the others end
+there. Which one it is does not depend on which was faster.
 
 ### BranchMappings
 
@@ -177,7 +180,8 @@ others end. A later join that names a branch that ended there does not wait for
 the one that went on. Give the edge after the first join a `BranchName`, and
 name that branch in the later join.
 
-A join without `Branches` takes the variables of every branch that arrived.
+A join without `Branches` takes the variables of every branch that arrived, and
+of every branch that ended before it, the one that forked included.
 Only the names listed in `Branches` are replaced by the variables of the
 branches they started. The branch that forked keeps its own data.
 
