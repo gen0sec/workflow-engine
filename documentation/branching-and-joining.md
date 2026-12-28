@@ -253,14 +253,15 @@ collection, one after the other, in the same branch:
 }
 ```
 
-`Items` is evaluated once, when the step begins. For each element:
+`Items` is evaluated when the step begins. For each element:
 1. The current element is set as the variable named by `As`.
 2. The activity executes with access to that variable.
 
 A checkpoint follows each item. A retry and a resume go on with the first item
 that did not finish, and with the same list. A resume evaluates `Items` again,
-but uses the new list only when it equals the saved one: its values then keep
-their Go types. An activity MUST NOT change a result after it returned it,
+but only to give the items that are still the same their Go types back. A list
+that JSON cannot hold is not saved: the resume then takes the new list, and
+skips as many items as had finished. An activity MUST NOT change a result after it returned it,
 because a checkpoint can be written at any time.
 
 Each item has its own `Context.History` and its own wait. When the step runs again, as in a loop or

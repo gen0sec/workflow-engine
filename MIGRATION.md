@@ -283,6 +283,7 @@ All accessors are nil-safe on the receiver.
 
 - A retry and a resume go on with the first item that did not finish. Before,
   they repeated every item.
-- `Items` is evaluated once per pass of the step, not again for a retry.
+- `Items` is evaluated once per pass of the step, not again for a retry. A resume
+  keeps the list of the pass.
 - Each item has its own `Context.History`. Before, a later item got the values
   that the first one recorded.

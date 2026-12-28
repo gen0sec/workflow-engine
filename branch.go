@@ -1172,8 +1172,8 @@ func (p *branch) executeStepEach(ctx context.Context, step *Step) (any, error) {
 }
 
 // beginEach finds the items of the Each block. A resumed pass keeps its list.
-// JSON changes the type of some values, so it takes the items of the
-// definition as long as they are the same as the saved ones.
+// JSON changes the type of some values, so it takes each item from the
+// definition as long as that is the same as the saved one.
 func (p *branch) beginEach(ctx context.Context, step *Step) error {
 	items, err := p.resolveEachItems(ctx, step.Each)
 	if p.each != nil && len(p.each.Items) > 0 {
@@ -1181,10 +1181,14 @@ func (p *branch) beginEach(ctx context.Context, step *Step) error {
 		if err := json.Unmarshal(p.each.Items, &saved); err != nil {
 			return err
 		}
-		if err != nil || !sameAsJSON(items, saved) {
-			items = saved
+		if err == nil {
+			for i := range min(len(items), len(saved)) {
+				if sameAsJSON(items[i], saved[i]) {
+					saved[i] = items[i]
+				}
+			}
 		}
-		p.eachItems = items
+		p.eachItems = saved
 		return nil
 	}
 	if err != nil {
@@ -1203,13 +1207,13 @@ func (p *branch) beginEach(ctx context.Context, step *Step) error {
 	return nil
 }
 
-// sameAsJSON reports whether items come back from JSON as saved.
-func sameAsJSON(items, saved []any) bool {
-	data, err := json.Marshal(items)
+// sameAsJSON reports whether item comes back from JSON as saved.
+func sameAsJSON(item, saved any) bool {
+	data, err := json.Marshal(item)
 	if err != nil {
 		return false
 	}
-	var back []any
+	var back any
 	return json.Unmarshal(data, &back) == nil && reflect.DeepEqual(back, saved)
 }
 

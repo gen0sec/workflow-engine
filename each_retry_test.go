@@ -199,6 +199,16 @@ type place struct{ Name string }
 // A resume gives the items of the definition to the activity as they are, and
 // not as JSON returns them.
 func TestAResumeKeepsTheTypeOfTheItems(t *testing.T) {
+	for name, change := range map[string]func(items []any) any{
+		"the same list": func(items []any) any { return items },
+		"another item":  func(items []any) any { return append([]any{"new"}, items[1:]...) },
+		"one item more": func(items []any) any { return append(slices.Clone(items), "new") },
+	} {
+		t.Run(name, func(t *testing.T) { checkItemTypes(t, change) })
+	}
+}
+
+func checkItemTypes(t *testing.T, change func(items []any) any) {
 	items := []any{1000001, 1000002, place{"home"}, int64(9007199254740993)}
 	var got []any
 	fail := true
@@ -217,8 +227,9 @@ func TestAResumeKeepsTheTypeOfTheItems(t *testing.T) {
 	require.Equal(t, ExecutionStatusFailed, runPasses(t, reg, first, false, steps).Status)
 	fail = false
 	second := newest(first)
+	steps[1].Each.Items = change(items)
 	noRunError(t, runPasses(t, reg, second, true, steps))
-	require.Equal(t, items, got)
+	require.Equal(t, items[1:], got[1:])
 	require.Contains(t, second.done, "each=/u/1000002")
 }
 
@@ -244,6 +255,11 @@ func TestAnItemThatJSONCannotHold(t *testing.T) {
 	require.Equal(t, 2, calls)
 	noRunError(t, runPasses(t, reg, newest(first), true, steps))
 	require.Equal(t, 4, calls)
+
+	// A list that is shorter now has nothing left to run.
+	steps[1].Each.Items = []any{}
+	noRunError(t, runPasses(t, reg, newest(first), true, steps))
+	require.Equal(t, 4, calls)
 }
 
 // A pass keeps its list when the definition or a variable changes.
@@ -263,7 +279,7 @@ func TestAResumeKeepsTheListOfThePass(t *testing.T) {
 	}
 }
 
-// Without its Each block, or under another name, the step begins again.
+// What another step left is not used.
 func TestAResumeForgetsTheItemsOfAStepThatIsNowAnother(t *testing.T) {
 	first := &itemRig{failures: map[string]int{"two": 1}}
 	require.Equal(t, ExecutionStatusFailed, runPasses(t, first.registry(), &first.crashRig, false, eachSteps("state.list", 0)).Status)
