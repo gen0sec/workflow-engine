@@ -45,6 +45,10 @@ type BranchState struct {
 	ErrorMessage string          `json:"error_message,omitempty"`
 	StepOutputs  map[string]any  `json:"step_outputs"`
 	Variables    map[string]any  `json:"variables"`
+	// Joined says which of the Variables hold what a join in a loop stored.
+	// The next round then leaves it out of what it stores. It is empty in
+	// checkpoints from before the field existed.
+	Joined map[string]*JoinedState `json:"joined,omitempty"`
 	// Wait is populated when the branch is hard-suspended on a durable
 	// wait (signal-wait or durable sleep). nil otherwise.
 	Wait *WaitState `json:"wait,omitempty"`
@@ -111,6 +115,7 @@ func (p *BranchState) Copy() *BranchState {
 		ErrorMessage:        p.ErrorMessage,
 		StepOutputs:         copyMap(p.StepOutputs),
 		Variables:           copyMap(p.Variables),
+		Joined:              maps.Clone(p.Joined),
 		Wait:                wait,
 		PauseRequested:      p.PauseRequested,
 		PauseReason:         p.PauseReason,

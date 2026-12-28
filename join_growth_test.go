@@ -1,7 +1,10 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +31,8 @@ func growthShapes(rounds int) map[string][]*Step {
 	}
 	mapped := meet("merge", goTo("count"), "a", "b")
 	mapped.Join.BranchMappings = map[string]string{"a": "res.left", "b": "res.right"}
+	picked := meet("last", goTo("count"), "c", "d")
+	picked.Join.BranchMappings = map[string]string{"c.a": "first", "c.b": "second"}
 	ab := func() []*Step {
 		return []*Step{
 			fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
@@ -54,6 +59,21 @@ func growthShapes(rounds int) map[string][]*Step {
 			meet("inner", goTo("merge"), "x", "y"),
 			fstep("sb", "", goTo("merge")),
 			meet("merge", goTo("count"), "a", "b")),
+		"an edge back into one side of a fork": append([]*Step{
+			{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo("fork")}},
+			fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+			fstep("sa", "", goToAs("sx", "x"), goToAs("sy", "y")),
+			fstep("sx", "", goTo("inner")), fstep("sy", "", goTo("inner")),
+			meet("inner", goTo("merge"), "x", "y"),
+			fstep("sb", "", goTo("merge")),
+			meet("merge", goTo("count"), "a", "b"),
+			fstep("end", ""),
+		}, again(rounds, "sa")...),
+		"a mapping that picks a stored branch": shape(append(ab(),
+			meet("merge", goTo("mid"), "a", "b"),
+			fstep("mid", "", goToAs("sc", "c"), goToAs("sd", "d")),
+			fstep("sc", "", goTo("last")), fstep("sd", "", goTo("last")),
+			picked)...),
 		"a join inside a branch, no names listed": shape(
 			fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
 			fstep("sa", "", goToAs("sx", "x"), goToAs("sy", "y")),
@@ -75,19 +95,40 @@ func lastCheckpointSize(t *testing.T, steps []*Step) int {
 // Each round replaces what the joins stored in the round before. The results of
 // other joins fill up over the first rounds, and then the size stays.
 func TestTheStateOfALoopWithAJoinDoesNotGrow(t *testing.T) {
-	few, many := growthShapes(8), growthShapes(60)
+	few, some, many := growthShapes(8), growthShapes(11), growthShapes(60)
 	for name := range few {
 		t.Run(name, func(t *testing.T) {
-			small, large := lastCheckpointSize(t, few[name]), lastCheckpointSize(t, many[name])
-			if large > small+small/10 {
-				t.Fatalf("the last checkpoint has %d bytes after 8 rounds and %d after 60", small, large)
+			small := lastCheckpointSize(t, few[name])
+			for _, steps := range [][]*Step{some[name], many[name]} {
+				if large := lastCheckpointSize(t, steps); large > small+small/10 {
+					t.Fatalf("the last checkpoint has %d bytes after 8 rounds and %d later", small, large)
+				}
 			}
 		})
 	}
 }
 
-// Branches without a name get a new one each round, and each keeps its state.
-// The size then follows the rounds, and does not double with each.
+// A resume from any checkpoint knows what the joins stored before it.
+func TestTheStateOfALoopDoesNotGrowAfterAResume(t *testing.T) {
+	for name, steps := range growthShapes(6) {
+		t.Run(name, func(t *testing.T) {
+			rig := &crashRig{}
+			noRunError(t, resumeRun(t, steps, rig, false))
+			want := len(rig.cps[len(rig.cps)-1])
+			for i := 0; i < len(rig.cps); i += 5 {
+				again := &crashRig{cps: rig.cps[:i+1], resume: i}
+				noRunError(t, resumeRun(t, steps, again, true))
+				if got := len(again.cps[len(again.cps)-1]); got > want+want/10 {
+					t.Fatalf("checkpoint %d: %d bytes at the end, and %d without the resume", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+// Branches without a name get a new one each round, and each keeps its state,
+// which holds those before it. The size follows the square of the rounds, and
+// does not double with each.
 func TestTheStateOfALoopWithoutNamesDoesNotDouble(t *testing.T) {
 	size := func(rounds int) int {
 		steps := []*Step{
@@ -98,9 +139,9 @@ func TestTheStateOfALoopWithoutNamesDoesNotDouble(t *testing.T) {
 		}
 		return lastCheckpointSize(t, append(steps, again(rounds, "fork")...))
 	}
-	small, large := size(3), size(9)
-	if large > 12*small {
-		t.Fatalf("the last checkpoint has %d bytes after 3 rounds and %d after 9", small, large)
+	small, large := size(6), size(12)
+	if large > 5*small {
+		t.Fatalf("the last checkpoint has %d bytes after 6 rounds and %d after 12", small, large)
 	}
 }
 
@@ -197,7 +238,187 @@ func TestALoopWithManyJoinsStaysFast(t *testing.T) {
 	}
 }
 
-func TestRunsBeforeLooksAtOneRound(t *testing.T) {
+// views returns the variables that "look" sees each time it runs.
+func views(t *testing.T, steps []*Step) []map[string]any {
+	t.Helper()
+	var seen []map[string]any
+	reg := resumeRegistry()
+	reg.MustRegister(ActivityFunc("data", func(Context, map[string]any) (any, error) {
+		return map[string]any{"id": 7, "left": map[string]any{"v": 1}}, nil
+	}))
+	reg.MustRegister(ActivityFunc("look", func(ctx Context, _ map[string]any) (any, error) {
+		state := map[string]any{}
+		for _, name := range ctx.Keys() {
+			state[name], _ = ctx.Get(name)
+		}
+		seen = append(seen, state)
+		return nil, nil
+	}))
+	wf, err := New(Options{Name: "views", Steps: steps})
+	require.NoError(t, err)
+	exec, err := NewExecution(wf, reg, WithScriptCompiler(newTestCompiler()))
+	require.NoError(t, err)
+	res, err := exec.Execute(t.Context())
+	require.NoError(t, err)
+	noRunError(t, res)
+	return seen
+}
+
+func asJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(b)
+}
+
+// In the first round nothing is old, so an edge back that is never taken
+// changes nothing, wherever it leads.
+func TestAnEdgeBackThatIsNotTakenChangesNoState(t *testing.T) {
+	steps := func(back string) []*Step {
+		look := &Step{Name: "look", Activity: "look", Next: []*Edge{goTo("end")}}
+		if back != "" {
+			look.Next = append(look.Next, goToIf(back, "false"))
+		}
+		return []*Step{
+			{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo("fork")}},
+			fstep("fork", "", goToAs("sb", "b"), goToAs("sa", "a")),
+			fstep("sb", "", goToAs("b1", "bb")), fstep("b1", "", goTo("outer")),
+			lasting(20, fstep("sa", "", goToAs("sx", "x"), goToAs("sy", "y"))),
+			fstep("sx", "xval", goTo("inner")), fstep("sy", "yval", goTo("inner")),
+			meet("inner", goTo("ta"), "x", "y"), fstep("ta", "", goTo("outer")),
+			meet("outer", goTo("look"), "a", "b"), look, fstep("end", "")}
+	}
+	want := asJSON(t, views(t, steps("")))
+	require.True(t, strings.Contains(want, `"y":{"round":1,"yval":"sy"}`), want)
+	for _, back := range []string{"fork", "sa", "sx", "sb", "b1", "ta"} {
+		require.Equal(t, want, asJSON(t, views(t, steps(back))), "edge back to "+back)
+	}
+}
+
+// A value of the workflow's own is never taken for the result of a join, also
+// under a name that a join uses.
+func TestALoopKeepsAValueNamedLikeABranch(t *testing.T) {
+	data := `{"id":7,"left":{"v":1}}`
+	for name, c := range map[string]struct {
+		store    string
+		unnamed  bool
+		mappings map[string]string
+		path     string
+	}{
+		"the branch":                  {store: "a", path: "a.a"},
+		"the branch, no names listed": {store: "a", unnamed: true, path: "a.a"},
+		"another branch":              {store: "b", path: "a.b"},
+		"a mapping":                   {store: "result", mappings: map[string]string{"a": "result"}, path: "result.result"},
+		"a mapping with a dot":        {store: "res", mappings: map[string]string{"a": "res.left"}, path: "res.left.res"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			join := meet("merge", goTo("look"), "a", "b")
+			if c.unnamed {
+				join.Join.Branches = nil
+			}
+			join.Join.BranchMappings = c.mappings
+			seen := views(t, append([]*Step{
+				{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo("fork")}},
+				fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+				{Name: "sa", Activity: "data", Store: c.store, Next: []*Edge{goTo("merge")}},
+				fstep("sb", "", goTo("merge")),
+				join, {Name: "look", Activity: "look", Next: []*Edge{goTo("count")}}, fstep("end", ""),
+			}, again(3, "fork")...))
+			require.Equal(t, 3, len(seen))
+			for i, state := range seen {
+				got, _ := getNestedField(state, c.path)
+				require.Equal(t, data, asJSON(t, got), fmt.Sprintf("round %d", i+1))
+			}
+		})
+	}
+}
+
+// The value that a step stored stays when a join puts it under a name that held
+// the state of a branch before.
+func TestALoopKeepsAValueThatReplacesTheStateOfABranch(t *testing.T) {
+	picks := meet("last", goTo("count"), "c", "d")
+	picks.Join.BranchMappings = map[string]string{"c.resp": "res"}
+	seen := views(t, append([]*Step{
+		{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo("fork")}},
+		fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+		fstep("sa", "", goTo("merge")), fstep("sb", "", goTo("merge")),
+		storedAs("res", meet("merge", goTo("look"), "a", "b")),
+		{Name: "look", Activity: "look", Next: []*Edge{goToAs("sc", "c"), goToAs("sd", "d")}},
+		{Name: "sc", Activity: "data", Store: "resp", Next: []*Edge{goTo("last")}},
+		fstep("sd", "", goTo("last")),
+		picks, fstep("end", ""),
+	}, again(2, "fork")...))
+	require.Equal(t, 2, len(seen))
+	id, _ := getNestedField(seen[1], "res.res.id")
+	require.Equal(t, "7", fmt.Sprint(id))
+}
+
+// Only a loop needs to know what its joins stored.
+func TestCheckpointsWithoutALoopDoNotNameWhatJoinsStored(t *testing.T) {
+	for back, want := range map[string]bool{"": false, "fork": true} {
+		look := fstep("look", "", goTo("end"))
+		if back != "" {
+			look.Next = append(look.Next, goToIf(back, "false"))
+		}
+		rig := &crashRig{}
+		noRunError(t, resumeRun(t, []*Step{
+			fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+			fstep("sa", "", goTo("merge")), fstep("sb", "", goTo("merge")),
+			meet("merge", goTo("look"), "a", "b"), look, fstep("end", ""),
+		}, rig, false))
+		require.Equal(t, want, strings.Contains(string(rig.cps[len(rig.cps)-1]), `"joined"`))
+	}
+}
+
+// Each round stores what the first one did.
+func TestEachRoundStoresTheSame(t *testing.T) {
+	for _, name := range []string{
+		"one join", "mapped names", "two joins in a row",
+		"two joins that store under one key", "a mapping that picks a stored branch",
+	} {
+		t.Run(name, func(t *testing.T) {
+			steps := growthShapes(3)[name]
+			for _, s := range steps {
+				for _, edge := range s.Next {
+					if edge.Step == "count" {
+						edge.Step = "look"
+					}
+				}
+			}
+			steps = append(steps, &Step{Name: "look", Activity: "look", Next: []*Edge{goTo("count")}})
+			seen := views(t, steps)
+			require.Equal(t, 3, len(seen))
+			for i, state := range seen[1:] {
+				got := strings.ReplaceAll(asJSON(t, state), fmt.Sprintf(`"round":%d`, i+2), `"round":1`)
+				require.Equal(t, asJSON(t, seen[0]), got, fmt.Sprintf("round %d", i+2))
+			}
+		})
+	}
+}
+
+func TestAVariableThatIsWrittenAnewIsNoLongerOfAJoin(t *testing.T) {
+	stored := map[string]any{"said": "x"}
+	fresh := func() *BranchLocalState {
+		s := NewBranchLocalState(nil, map[string]any{"a": stored, "res": map[string]any{"left": stored}, "ab": stored})
+		s.joined = map[string]*JoinedState{"a": {By: "merge"}, "res.left": {By: "merge"}, "ab": {By: "merge"}}
+		return s
+	}
+	for name, c := range map[string]struct {
+		do   func(s *BranchLocalState)
+		want string
+	}{
+		"another value":            {func(s *BranchLocalState) { s.Set("a", map[string]any{"said": "x"}) }, "ab res.left"},
+		"a value with a join's in": {func(s *BranchLocalState) { s.Set("res", 1) }, "a ab"},
+		"deleted":                  {func(s *BranchLocalState) { s.Delete("a") }, "ab res.left"},
+		"the same value again":     {func(s *BranchLocalState) { s.Set("a", stored) }, "a ab res.left"},
+	} {
+		s := fresh()
+		c.do(s)
+		require.Equal(t, c.want, strings.Join(slices.Sorted(maps.Keys(s.joined)), " "), name)
+	}
+}
+
+func TestIsOfEarlierRound(t *testing.T) {
 	step := func(name string, next ...string) *Step {
 		s := fstep(name, "")
 		for _, n := range next {
@@ -205,7 +426,7 @@ func TestRunsBeforeLooksAtOneRound(t *testing.T) {
 		}
 		return s
 	}
-	wf, err := New(Options{Name: "rounds", Steps: []*Step{
+	nested, err := New(Options{Name: "nested", Steps: []*Step{
 		step("begin", "o1"),
 		step("o1", "i1"),
 		step("i1", "i2"), step("i2", "i3"), step("i3", "i1", "o2"),
@@ -213,14 +434,24 @@ func TestRunsBeforeLooksAtOneRound(t *testing.T) {
 		step("end"),
 	}})
 	require.NoError(t, err)
+	twoWaysIn, err := New(Options{Name: "two ways in", Steps: []*Step{
+		step("begin", "x", "y"), step("x", "y"), step("y", "x", "end"), step("end"),
+	}})
+	require.NoError(t, err)
 	for _, c := range []struct {
-		step, target string
+		wf           *Workflow
+		writer, join string
 		want         bool
 	}{
-		{"o1", "o2", true}, {"o2", "o1", false}, {"o1", "i2", true}, {"o2", "i2", false},
-		{"i1", "i3", true}, {"i2", "i3", true}, {"i3", "i2", false}, {"i3", "i1", false},
-		{"i3", "o2", true}, {"i2", "i2", false}, {"begin", "i2", true}, {"i2", "begin", false},
+		{nested, "o1", "o2", false}, {nested, "o2", "o1", true},
+		{nested, "o1", "i2", false}, {nested, "o2", "i2", true},
+		{nested, "i1", "i3", false}, {nested, "i2", "i3", false},
+		{nested, "i3", "i2", true}, {nested, "i3", "i1", true},
+		{nested, "i3", "o2", false},
+		{nested, "begin", "i2", false}, {nested, "i3", "end", false},
+		{nested, "removed", "i2", false},
+		{twoWaysIn, "x", "y", false}, {twoWaysIn, "y", "x", false},
 	} {
-		require.Equal(t, c.want, runsBefore(wf, c.step, c.target, nil), c.step+" before "+c.target)
+		require.Equal(t, c.want, c.wf.isOfEarlierRound(c.writer, c.join), c.writer+" at "+c.join)
 	}
 }

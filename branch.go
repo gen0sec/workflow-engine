@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"strings"
 	"sync"
@@ -36,8 +37,9 @@ type branchOptions struct {
 	Workflow           *Workflow
 	ActivityRegistry   map[string]Activity
 	Logger             *slog.Logger
-	Inputs             map[string]any // Initial inputs (readonly)
-	Variables          map[string]any // Initial variables (will be copied)
+	Inputs             map[string]any          // Initial inputs (readonly)
+	Variables          map[string]any          // Initial variables (will be copied)
+	Joined             map[string]*JoinedState // What of Variables joins stored
 	activityExecutor   activityExecutor
 	UpdatesChannel     chan<- branchSnapshot
 	ScriptCompiler     script.Compiler
@@ -70,6 +72,7 @@ type branchOptions struct {
 type branchSpec struct {
 	Step      *Step
 	Variables map[string]any
+	Joined    map[string]*JoinedState
 	Name      string // Optional name for the branch from Edge.branch
 }
 
@@ -88,6 +91,7 @@ type branchSnapshot struct {
 	// the execution has recorded already must not move the branch back.
 	Seq          int
 	Variables    map[string]any
+	Joined       map[string]*JoinedState
 	Advance      bool
 	Error        error
 	Timestamp    time.Time
@@ -110,10 +114,11 @@ type waitRequest struct {
 
 // joinRequest indicates a branch is waiting at a join step
 type joinRequest struct {
-	StepName    string         `json:"step_name"`
-	Config      *JoinConfig    `json:"config"`
-	Variables   map[string]any `json:"variables"`
-	StepOutputs map[string]any `json:"step_outputs"`
+	StepName    string                  `json:"step_name"`
+	Config      *JoinConfig             `json:"config"`
+	Variables   map[string]any          `json:"variables"`
+	Joined      map[string]*JoinedState `json:"joined,omitempty"`
+	StepOutputs map[string]any          `json:"step_outputs"`
 }
 
 // branch represents an execution branch through a workflow with owned state
@@ -128,9 +133,10 @@ type branch struct {
 	// of its variables taken at the moment it moved there. Only the branch
 	// goroutine touches them. A checkpoint written mid-step uses the pair,
 	// so a resume never sees a step with the variables of a later one.
-	progressStep string
-	progressVars map[string]any
-	progressSeq  int
+	progressStep   string
+	progressVars   map[string]any
+	progressJoined map[string]*JoinedState
+	progressSeq    int
 	// unrecorded names the steps whose output the state does not hold yet.
 	unrecorded []string
 	startTime  time.Time
@@ -167,6 +173,7 @@ func newBranch(id string, step *Step, opts branchOptions) *branch {
 	logger = logger.With("branch_id", id)
 
 	state := NewBranchLocalState(opts.Inputs, opts.Variables)
+	state.joined = maps.Clone(opts.Joined)
 
 	p := &branch{
 		id:                 id,
@@ -236,10 +243,20 @@ func (p *branch) Variables() map[string]any {
 	return copyMap(p.state.variables)
 }
 
+// Joined says which of the current variables hold what a join stored. Read it
+// after Variables: a variable that is written in between is then no longer in
+// it, and keeps its value.
+func (p *branch) Joined() map[string]*JoinedState {
+	p.state.mu.RLock()
+	defer p.state.mu.RUnlock()
+	return maps.Clone(p.state.joined)
+}
+
 // markProgress records the current step with a copy of the variables.
 func (p *branch) markProgress() map[string]any {
 	p.progressStep = p.currentStep.Name
 	p.progressVars = p.Variables()
+	p.progressJoined = p.Joined()
 	p.progressSeq++
 	return p.progressVars
 }
@@ -253,6 +270,7 @@ func (p *branch) advance() {
 		Status:    p.status,
 		NextStep:  p.currentStep.Name,
 		Variables: vars,
+		Joined:    p.progressJoined,
 		Seq:       p.progressSeq,
 		Advance:   true,
 		StartTime: p.startTime,
@@ -299,6 +317,7 @@ func (p *branch) Run(ctx context.Context) error {
 			// message, so no checkpoint has the one without the other.
 			if p.progressStep != p.currentStep.Name {
 				snapshot.Variables = p.markProgress()
+				snapshot.Joined = p.progressJoined
 				snapshot.NextStep = p.currentStep.Name
 				snapshot.Seq = p.progressSeq
 			}
@@ -447,6 +466,7 @@ func (p *branch) Run(ctx context.Context) error {
 			NewBranches: pathsToCreate,
 			NextStep:    nextStep,
 			Variables:   vars,
+			Joined:      p.Joined(),
 			Seq:         p.progressSeq,
 			StartTime:   p.startTime,
 			EndTime:     p.endTime,
@@ -797,6 +817,7 @@ func (p *branch) handleJoinStep(_ context.Context, step *Step) (any, error) {
 			StepName:    step.Name,
 			Config:      step.Join,
 			Variables:   p.Variables(),
+			Joined:      p.Joined(),
 			StepOutputs: copyMap(p.stepOutputs),
 		},
 		StartTime: p.startTime,
@@ -994,6 +1015,7 @@ func (p *branch) handleBranching(ctx context.Context) ([]branchSpec, error) {
 		pathSpecs = append(pathSpecs, branchSpec{
 			Step:      nextStep,
 			Variables: p.Variables(),
+			Joined:    p.Joined(),
 			Name:      edge.BranchName,
 		})
 	}
