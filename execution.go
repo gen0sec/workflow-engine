@@ -1252,6 +1252,12 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			state.Status = ExecutionStatusFailed
 			state.ErrorMessage = snapshot.Error.Error()
 			state.EndTime = snapshot.EndTime
+			// A resume waits again after a timeout, and its clock starts then.
+			if w := state.Wait; w != nil && w.Kind == WaitKindSignal && errors.Is(snapshot.Error, ErrWaitTimeout) {
+				renewed := *w
+				renewed.WakeAt, renewed.Remaining = time.Time{}, w.Timeout
+				state.Wait = &renewed
+			}
 		})
 
 		// Trigger branch failure callback
@@ -2344,12 +2350,6 @@ func (e *Execution) resetFailedBranches() error {
 			state.Status = ExecutionStatusPending
 			state.ErrorMessage = ""
 			state.EndTime = time.Time{}
-			// A wait that timed out would do so again at once.
-			if w := state.Wait; w != nil && w.Kind == WaitKindSignal && !w.WakeAt.IsZero() && !time.Now().Before(w.WakeAt) {
-				renewed := *w
-				renewed.WakeAt = time.Now().Add(w.Timeout)
-				state.Wait = &renewed
-			}
 			e.logger.Info("reset failed branch for resumption", "branch_id", branchID, "restart_step", state.CurrentStep)
 		})
 	}

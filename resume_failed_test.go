@@ -227,6 +227,49 @@ func TestAResumeKeepsAWaitThatDidNotTimeOut(t *testing.T) {
 	require.True(t, after.WakeAt.Equal(before.WakeAt), "the deadline stays")
 }
 
+// A failure for another reason does not start a timeout again whose deadline
+// has passed: what the workflow does after a timeout comes at once.
+func TestAResumeAfterTheDeadlineTakesTheTimeoutRoute(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		signals := &failingStore{SignalStore: NewMemorySignalStore()}
+		failed := false
+		reg := resumeRegistry()
+		reg.MustRegister(ActivityFunc("ask", func(ctx Context, _ map[string]any) (any, error) {
+			_, err := ctx.Wait("go", 100*time.Millisecond)
+			if errors.Is(err, ErrWaitTimeout) && !failed {
+				failed = true
+				return nil, errors.New("the fallback failed")
+			}
+			if errors.Is(err, ErrWaitTimeout) {
+				return "fallback", nil
+			}
+			return nil, err
+		}))
+		for name, wait := range map[string]*Step{
+			"a wait step": {Name: "wait", WaitSignal: &WaitSignalConfig{Topic: "go", Timeout: 100 * time.Millisecond, OnTimeout: "end"}, Next: []*Edge{goTo("end")}},
+			"an activity": {Name: "wait", Activity: "ask", Next: []*Edge{goTo("end")}},
+		} {
+			run := func(rig *crashRig, resume bool) ExecutionStatus {
+				res, err := strictRun(t, []*Step{wait, fstep("end", "")}, reg, rig, resume, WithSignalStore(signals))
+				require.NoError(t, err)
+				return res.Status
+			}
+			rig := &crashRig{}
+			require.Equal(t, ExecutionStatusSuspended, run(rig, false), name)
+			if late || name == "an activity" {
+				time.Sleep(120 * time.Millisecond)
+			}
+			signals.fail = name == "a wait step"
+			rig = newest(rig)
+			require.Equal(t, ExecutionStatusFailed, run(rig, true), name)
+			time.Sleep(120 * time.Millisecond)
+			rig = newest(rig)
+			require.Equal(t, ExecutionStatusCompleted, run(rig, true), name)
+		}
+		failed = false
+	}
+}
+
 // A sleep that ended is not repeated when what follows it failed.
 func TestAResumeDoesNotRepeatASleepThatEnded(t *testing.T) {
 	steps := []*Step{{Name: "nap", Sleep: &SleepConfig{Duration: 50 * time.Millisecond},
