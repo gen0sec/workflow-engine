@@ -10,6 +10,9 @@ import (
 // checkpoint for the given execution ID. Use errors.Is to check for it.
 var ErrNoCheckpoint = errors.New("workflow: no checkpoint found")
 
+// errRunReturned refuses a checkpoint of a run that has returned.
+var errRunReturned = errors.New("workflow: the run has returned, so nothing more is saved")
+
 // ErrAlreadyStarted is returned when Run/Execute is called on an Execution
 // that has already been started.
 var ErrAlreadyStarted = errors.New("workflow: execution already started")
@@ -211,8 +214,9 @@ func ClassifyError(err error) *WorkflowError {
 
 // MatchesErrorType checks if an error matches a specified error type pattern
 func MatchesErrorType(err error, errorType string) bool {
-	// Fence violations are never retryable or catchable
-	if errors.Is(err, ErrFenceViolation) {
+	// Fence violations, and a run that has returned, are never retryable or
+	// catchable
+	if errors.Is(err, ErrFenceViolation) || errors.Is(err, errRunReturned) {
 		return false
 	}
 	// Wait-unwinds are not failures — they are suspensions — and must

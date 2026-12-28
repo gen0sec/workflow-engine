@@ -195,6 +195,9 @@ type Execution struct {
 	// from mutex to avoid interacting with the existing RWMutex
 	// protocol around activeBranches and started/ran.
 	checkpointMu sync.Mutex
+
+	// returned is set once the run has returned, guarded by checkpointMu.
+	returned bool
 }
 
 // NewExecution creates a new execution for the given workflow and
@@ -400,11 +403,23 @@ func (e *Execution) GetOutputs() map[string]any {
 func (e *Execution) saveCheckpoint(ctx context.Context) error {
 	e.checkpointMu.Lock()
 	defer e.checkpointMu.Unlock()
+	if e.returned {
+		return errRunReturned
+	}
 	e.checkpointCounter++
 	checkpoint := e.state.ToCheckpoint()
 	checkpoint.ID = fmt.Sprintf("%d", e.checkpointCounter)
 	checkpoint.SchemaVersion = CheckpointSchemaVersion
 	return e.checkpointer.SaveCheckpoint(ctx, checkpoint)
+}
+
+// endSaves makes every later saveCheckpoint fail, and waits for one that is
+// running. An activity that ignores the end of its context can finish after
+// Execute returned, when another worker may already have resumed the run.
+func (e *Execution) endSaves() {
+	e.checkpointMu.Lock()
+	defer e.checkpointMu.Unlock()
+	e.returned = true
 }
 
 // loadCheckpoint loads execution state from the latest checkpoint.
@@ -689,6 +704,7 @@ func (e *Execution) run(ctx context.Context) error {
 	e.ran = true
 	callerCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
+	defer e.endSaves()
 	defer cancel()
 
 	// Set initial running status and start time
@@ -2555,7 +2571,10 @@ func (e *Execution) executeActivity(ctx context.Context, stepName, branchID stri
 	// brought up to the step it is in, with the variables it had when it
 	// began that step: a resume then repeats this activity, never skips it.
 	e.recordBranchProgress(branchID)
-	if checkpointErr := e.saveCheckpoint(ctx); checkpointErr != nil {
+	if checkpointErr := e.saveCheckpoint(ctx); errors.Is(checkpointErr, errRunReturned) {
+		e.logger.Warn("activity finished after the run returned", "step_name", stepName, "branch_id", branchID)
+		return nil, checkpointErr
+	} else if checkpointErr != nil {
 		e.logger.Error("failed to save checkpoint", "error", checkpointErr)
 		return nil, checkpointErr
 	}
