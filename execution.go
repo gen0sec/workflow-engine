@@ -960,8 +960,14 @@ func (e *Execution) registerBranches(kind startKind, parentID, at string, joined
 				lineage[id] = ancestorsOf(id, s.branchStates)
 			}
 		}
+		var origins map[string]int
+		var forks map[int]string
+		if kind == startAfterJoin {
+			origins, forks = s.joinedLineage(at, joined)
+		}
 		for _, br := range branches {
 			s.registerBranch(parent, at, fresh, br)
+			s.branchStates[br.ID()].addLineage(origins, forks)
 		}
 		switch kind {
 		case startFork:
@@ -971,6 +977,58 @@ func (e *Execution) registerBranches(kind startKind, parentID, at string, joined
 		}
 	})
 	return err
+}
+
+// joinedLineage returns the origins and forks of a branch that goes on after a
+// join at the step at: it follows every branch that arrived there, not only the
+// one whose id it has. A later join that names one of them then waits for it.
+func (s *executionState) joinedLineage(at string, joined []string) (map[string]int, map[int]string) {
+	origins, forks := map[string]int{}, map[int]string{}
+	for _, id := range joined {
+		state := s.branchStates[id]
+		if state == nil || state.Start == 0 {
+			continue
+		}
+		for name, start := range state.Origins {
+			if other := s.branchStates[name]; other == nil || other.Start != start {
+				continue // the name started again
+			}
+			origins[name] = start
+			if step, ok := state.Forks[start]; ok && forks[start] == "" {
+				forks[start] = step
+			}
+		}
+	}
+	for _, id := range joined {
+		if state := s.branchStates[id]; state != nil && state.Start != 0 && s.originNames[id] {
+			origins[id] = state.Start
+			forks[state.Start] = at
+		}
+	}
+	return origins, forks
+}
+
+// addLineage adds what joinedLineage returned. The branch is no ancestor of
+// itself, and what it knows about the steps of its own ancestors stays.
+func (p *BranchState) addLineage(origins map[string]int, forks map[int]string) {
+	for name, start := range origins {
+		if name == p.ID {
+			continue
+		}
+		if p.Origins == nil {
+			p.Origins = map[string]int{}
+		}
+		if p.Forks == nil {
+			p.Forks = map[int]string{}
+		}
+		if old, ok := p.Origins[name]; ok && old != start {
+			delete(p.Forks, old) // one entry for each name, not for each round
+		}
+		p.Origins[name] = start
+		if step, ok := forks[start]; ok && p.Forks[start] == "" {
+			p.Forks[start] = step
+		}
+	}
 }
 
 // carryLateness keeps the late branches of the joins up to date when branches
@@ -2018,6 +2076,16 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step, block
 				state.EndTime = now
 				if id == continuing {
 					state.Variables = variables
+				}
+			}
+		}
+		// Branches that came too late for an earlier round can still be on
+		// their way.
+		if js := s.joinStates[step.Name]; js != nil {
+			for _, id := range js.Late {
+				state := s.branchStates[id]
+				if state != nil && state.Status != ExecutionStatusCompleted && state.Status != ExecutionStatusFailed && !slices.Contains(late, id) {
+					late = append(late, id)
 				}
 			}
 		}

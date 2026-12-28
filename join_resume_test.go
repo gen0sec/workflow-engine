@@ -15,7 +15,11 @@ import (
 func resumeRegistry() *ActivityRegistry {
 	reg := NewActivityRegistry()
 	reg.MustRegister(ActivityFunc("w", func(_ Context, p map[string]any) (any, error) {
-		time.Sleep(2 * time.Millisecond)
+		ms, ok := p["ms"].(int)
+		if !ok {
+			ms = 2
+		}
+		time.Sleep(time.Duration(ms) * time.Millisecond)
 		return p["text"], nil
 	}))
 	reg.MustRegister(ActivityFunc("one", func(Context, map[string]any) (any, error) { return 1, nil }))
@@ -93,6 +97,18 @@ func TestResumeFromEveryCheckpointOfTheJoinShapes(t *testing.T) {
 			fstep("after", ""),
 		}, map[string]int{"tail": 1, "after": 1}},
 	}
+	for name, steps := range meetTwiceShapes() {
+		shapes[name] = struct {
+			first string
+			steps []*Step
+			want  map[string]int
+		}{"fork", steps, map[string]int{"tg": 1, "after": 1}}
+	}
+	shapes["late branches of two rounds"] = struct {
+		first string
+		steps []*Step
+		want  map[string]int
+	}{"fork", lateInTwoRounds(), map[string]int{"after": 2, "end": 1}}
 	for _, named := range []bool{true, false} {
 		shapes[fmt.Sprintf("an edge back, named %v", named)] = struct {
 			first string
