@@ -661,8 +661,10 @@ func (p *branch) handleWaitSignalStep(ctx context.Context, step *Step) (any, err
 				"on_timeout", cfg.OnTimeout)
 			return catchErrorSentinel, nil
 		}
-		return nil, NewWorkflowError(ErrorTypeTimeout,
+		timedOut := NewWorkflowError(ErrorTypeTimeout,
 			fmt.Sprintf("wait_signal step %q: timed out on topic %q", step.Name, resolvedTopic))
+		timedOut.Wrapped = ErrWaitTimeout
+		return nil, timedOut
 	}
 
 	// Suspend: return the unwind sentinel. branch.Run sends a waitRequest

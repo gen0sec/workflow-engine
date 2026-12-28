@@ -439,15 +439,13 @@ func (e *Execution) loadCheckpoint(ctx context.Context, priorExecutionID string)
 		return nil
 	}
 
-	// Handle failed executions
+	// A crash can come after a branch failed and before the run did, so the
+	// status of the run does not tell whether there is something to reset.
+	if err := e.resetFailedBranches(); err != nil {
+		return err
+	}
 	if lastStatus == ExecutionStatusFailed {
-		// Reset failed branches for resumption
-		if err := e.resetFailedBranches(); err != nil {
-			return fmt.Errorf("failed to reset failed branches for resumption: %w", err)
-		}
-
-		originalErr := e.state.GetError()
-		if originalErr != nil {
+		if originalErr := e.state.GetError(); originalErr != nil {
 			e.logger.Info("resuming execution from failure", "original_error", originalErr.Error())
 		}
 
@@ -689,6 +687,7 @@ func (e *Execution) buildSuspensionInfo() *SuspensionInfo {
 // run the workflow execution, blocking until completion or error
 func (e *Execution) run(ctx context.Context) error {
 	e.ran = true
+	callerCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -831,8 +830,9 @@ func (e *Execution) run(ctx context.Context) error {
 		Error:        finalErr,
 	})
 
-	// Final checkpoint
-	if checkpointErr := e.saveCheckpoint(ctx); checkpointErr != nil {
+	// Final checkpoint. A failure has ended ctx, and a store that honours its
+	// context would refuse to save it.
+	if checkpointErr := e.saveCheckpoint(callerCtx); checkpointErr != nil {
 		e.logger.Error("failed to save final checkpoint", "error", checkpointErr)
 	}
 
@@ -1252,6 +1252,12 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			state.Status = ExecutionStatusFailed
 			state.ErrorMessage = snapshot.Error.Error()
 			state.EndTime = snapshot.EndTime
+			// A resume waits again after a timeout, and its clock starts then.
+			if w := state.Wait; w != nil && w.Kind == WaitKindSignal && errors.Is(snapshot.Error, ErrWaitTimeout) {
+				renewed := *w
+				renewed.WakeAt, renewed.Remaining = time.Time{}, w.Timeout
+				state.Wait = &renewed
+			}
 		})
 
 		// Trigger branch failure callback
@@ -2326,72 +2332,28 @@ func (e *Execution) evaluateJoinNextSteps(ctx context.Context, step *Step, merge
 	return specs, nil
 }
 
-// resetFailedBranches resets failed branches for resumption by finding the last successful step
+// resetFailedBranches makes every failed branch start its failed step again. It
+// changes nothing when one of these steps is gone from the workflow.
 func (e *Execution) resetFailedBranches() error {
-	// Find failed branches and reset them
+	var failed []string
 	for branchID, branchState := range e.state.GetBranchStates() {
-		if branchState.Status == ExecutionStatusFailed {
-			// Find the step that was running when it failed
-			var currentStep *Step
-			var ok bool
-
-			if branchState.CurrentStep != "" {
-				// Try to restart from the step that failed
-				currentStep, ok = e.workflow.GetStep(branchState.CurrentStep)
-				if !ok {
-					// If the current step is not found, try to find a suitable restart point
-					e.logger.Warn("failed step not found in workflow, attempting to find restart point",
-						"branch_id", branchID, "failed_step", branchState.CurrentStep)
-					currentStep = e.findRestartStep(branchState)
-				}
-			}
-
-			if currentStep == nil {
-				// If we can't find a restart point, start from the beginning
-				e.logger.Warn("could not find restart point for failed branch, restarting from beginning",
-					"branch_id", branchID)
-				currentStep = e.workflow.Start()
-			}
-
-			// Reset branch state for resumption
-			branchState.Status = ExecutionStatusPending
-			branchState.ErrorMessage = ""
-			branchState.CurrentStep = currentStep.Name
-
-			// Recreate the execution branch
-			e.addActiveBranch(branchID, e.createBranchWithVariables(branchID, currentStep, branchState.Variables, branchState.Joined))
-
-			e.logger.Info("reset failed branch for resumption",
-				"branch_id", branchID,
-				"restart_step", currentStep.Name)
+		if branchState.Status != ExecutionStatusFailed {
+			continue
 		}
+		if _, ok := e.workflow.GetStep(branchState.CurrentStep); !ok {
+			return fmt.Errorf("step %q not found in workflow for branch %s", branchState.CurrentStep, branchID)
+		}
+		failed = append(failed, branchID)
 	}
-
+	for _, branchID := range failed {
+		e.state.UpdateBranchState(branchID, func(state *BranchState) {
+			state.Status = ExecutionStatusPending
+			state.ErrorMessage = ""
+			state.EndTime = time.Time{}
+			e.logger.Info("reset failed branch for resumption", "branch_id", branchID, "restart_step", state.CurrentStep)
+		})
+	}
 	return nil
-}
-
-// findRestartStep attempts to find a suitable step to restart from based on completed step outputs
-func (e *Execution) findRestartStep(branchState *BranchState) *Step {
-	// Find the last successfully completed step by checking step outputs
-	var lastCompletedStep *Step
-
-	for stepName := range branchState.StepOutputs {
-		if step, ok := e.workflow.GetStep(stepName); ok {
-			// This step completed successfully, it could be a restart point
-			// Check if it has next steps
-			if len(step.Next) > 0 {
-				// Find the first next step that exists in the workflow
-				for _, edge := range step.Next {
-					if nextStep, exists := e.workflow.GetStep(edge.Step); exists {
-						return nextStep
-					}
-				}
-			}
-			lastCompletedStep = step
-		}
-	}
-
-	return lastCompletedStep
 }
 
 // createBranch creates a new branch using the options pattern
