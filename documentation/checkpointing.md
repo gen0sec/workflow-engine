@@ -167,6 +167,12 @@ check function returns an error, `SaveCheckpoint` returns
 This ensures a stale worker stops promptly rather than continuing to
 process work that another worker has taken over.
 
+## After a run has returned
+
+Once `Execute` returns, the engine saves nothing more. An activity that ignores
+the end of its context can still finish later. Its result is dropped, and a
+resume runs it again, so such an activity SHOULD be safe to repeat.
+
 ## Writing a custom checkpointer
 
 For production, you'll typically implement `Checkpointer` backed by a
