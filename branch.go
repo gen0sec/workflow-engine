@@ -772,13 +772,6 @@ func (p *branch) handlePauseStep(ctx context.Context, step *Step) (any, error) {
 		}
 		// Advance past the pause step so resume lands at the successor.
 		p.currentStep = specs[0].Step
-		// Carry forward the matched edge's variables so any branching
-		// state transforms are preserved.
-		if specs[0].Variables != nil {
-			for k, v := range specs[0].Variables {
-				p.state.Set(k, v)
-			}
-		}
 	}
 	// A pause step with zero matching edges (or none defined) is a
 	// terminal hold: after unpause the branch has no successor and

@@ -2154,11 +2154,12 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked
 	states := e.state.GetBranchStates()
 	view := e.newJoinView(step, states, blocked)
 	there := view.there
+	clean := &roundCleaner{workflow: e.workflow, join: step.Name, done: map[cleanedValue]cleanedState{}}
 	// source returns the variables that stand for id: its own, or when it did
 	// not arrive, those of the branches it started that did. With several, the
 	// variables of the branch itself come first, then those of the branches it
 	// started in the order of their ids. A later one replaces an earlier one
-	// where they share a name.
+	// where they share a name, but not with a result of an earlier round.
 	source := func(id string) (map[string]any, map[string]*JoinedState) {
 		if !e.joinNamesBranch(step, id) {
 			return states[id].Variables, states[id].Joined
@@ -2172,12 +2173,23 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked
 		}
 		vars := make(map[string]any)
 		joined := make(map[string]*JoinedState)
+		fresh := make(map[string]bool)
 		for _, f := range from {
+			ofRound, _ := clean.clean(states[f].Variables, states[f].Joined)
 			for name, value := range states[f].Variables {
+				if _, ok := ofRound[name]; ok {
+					fresh[name] = true
+				} else if fresh[name] {
+					continue
+				}
 				vars[name] = value
 				forgetJoined(joined, name)
+				for key, j := range states[f].Joined {
+					if key == name || inName(key, name) {
+						joined[key] = j
+					}
+				}
 			}
-			maps.Copy(joined, states[f].Joined)
 		}
 		return vars, joined
 	}
@@ -2195,7 +2207,6 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked
 
 	merged := make(map[string]any)
 	stored := make(map[string]*JoinedState)
-	clean := &roundCleaner{workflow: e.workflow, join: step.Name, done: map[cleanedValue]cleanedState{}}
 	inLoop := e.inLoop(step)
 	store := func(name string, vars map[string]any, in map[string]*JoinedState) {
 		vars, in = clean.clean(vars, in)

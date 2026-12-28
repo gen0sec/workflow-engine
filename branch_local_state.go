@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"reflect"
 	"sort"
 	"sync"
 )
@@ -32,9 +31,7 @@ func NewBranchLocalState(inputs, variables map[string]any) *BranchLocalState {
 func (s *BranchLocalState) Set(key string, value any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !sameMap(s.variables[key], value) {
-		forgetJoined(s.joined, key)
-	}
+	forgetJoined(s.joined, key)
 	s.variables[key] = value
 }
 
@@ -44,13 +41,6 @@ func (s *BranchLocalState) Delete(key string) {
 	defer s.mu.Unlock()
 	delete(s.variables, key)
 	forgetJoined(s.joined, key)
-}
-
-// sameMap reports whether a and b are one map, and not two that are equal.
-func sameMap(a, b any) bool {
-	x, ok := a.(map[string]any)
-	y, also := b.(map[string]any)
-	return ok && also && reflect.ValueOf(x).Pointer() == reflect.ValueOf(y).Pointer()
 }
 
 // Keys returns the names of all branch-local variables in sorted

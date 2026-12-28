@@ -191,10 +191,14 @@ variables of a branch do not hold it a second time: after a join of `a` and `b`
 there is `state.a`, but no `state.a.a` with the round before. The same holds for
 what a later join of the loop stored in the round before: `state.c` stays, and
 there is no `state.a.c`. To keep a value of an earlier round, store it under a
-name of its own. What other joins stored earlier in the same round stays, and so
+name of its own. Store only the field you need, not the whole `state.a`: what a
+step stores is never left out, so such copies nest inside each other and can
+double with each round. What other joins stored earlier in the same round stays, and so
 does every value that a step stored, also under the name of a branch. When a loop
 can be entered at several steps, the order of its joins in a round is not known,
-and only a join's own earlier result is left out.
+and only a join's own earlier result is left out. With several joins in a row the
+state can then get large. Lead the edge back to the fork, or map only the values
+you need.
 
 Name the branches of a loop that runs for many rounds. A branch without a name
 gets a new id each round, and its state is kept beside those of the rounds

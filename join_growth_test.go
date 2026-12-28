@@ -69,6 +69,11 @@ func growthShapes(rounds int) map[string][]*Step {
 			meet("merge", goTo("count"), "a", "b"),
 			fstep("end", ""),
 		}, again(rounds, "sa")...),
+		"several branches for one name": shape(
+			fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+			fstep("sa", "", goToAs("a1", "x1"), goToAs("a2", "x2")),
+			fstep("a1", "", goTo("merge")), fstep("a2", "", goTo("merge")), fstep("sb", "", goTo("merge")),
+			meet("merge", goTo("count"), "a", "b")),
 		"a mapping that picks a stored branch": shape(append(ab(),
 			meet("merge", goTo("mid"), "a", "b"),
 			fstep("mid", "", goToAs("sc", "c"), goToAs("sd", "d")),
@@ -246,6 +251,14 @@ func views(t *testing.T, steps []*Step) []map[string]any {
 	reg.MustRegister(ActivityFunc("data", func(Context, map[string]any) (any, error) {
 		return map[string]any{"id": 7, "left": map[string]any{"v": 1}}, nil
 	}))
+	reg.MustRegister(ActivityFunc("note", func(ctx Context, _ map[string]any) (any, error) {
+		v, _ := ctx.Get("a")
+		if a, ok := v.(map[string]any); ok {
+			a["note"] = "mine"
+			ctx.Set("a", a)
+		}
+		return nil, nil
+	}))
 	reg.MustRegister(ActivityFunc("look", func(ctx Context, _ map[string]any) (any, error) {
 		state := map[string]any{}
 		for _, name := range ctx.Keys() {
@@ -256,12 +269,29 @@ func views(t *testing.T, steps []*Step) []map[string]any {
 	}))
 	wf, err := New(Options{Name: "views", Steps: steps})
 	require.NoError(t, err)
-	exec, err := NewExecution(wf, reg, WithScriptCompiler(newTestCompiler()))
-	require.NoError(t, err)
-	res, err := exec.Execute(t.Context())
-	require.NoError(t, err)
-	noRunError(t, res)
-	return seen
+	cp := newSpikeMemoryCheckpointer()
+	var with []ExecuteOption
+	for range 20 {
+		exec, err := NewExecution(wf, reg, WithScriptCompiler(newTestCompiler()), WithCheckpointer(cp))
+		require.NoError(t, err)
+		res, err := exec.Execute(t.Context(), with...)
+		require.NoError(t, err)
+		if res.Status != ExecutionStatusSuspended && res.Status != ExecutionStatusPaused {
+			noRunError(t, res)
+			return seen
+		}
+		if len(with) == 0 {
+			with = []ExecuteOption{ResumeFrom(exec.ID())}
+		}
+		for _, b := range res.Suspension.SuspendedBranches {
+			if b.Reason == SuspensionReasonPaused {
+				require.NoError(t, UnpauseBranchInCheckpoint(t.Context(), cp, exec.ID(), b.BranchID))
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the run does not end")
+	return nil
 }
 
 func asJSON(t *testing.T, v any) string {
@@ -353,6 +383,68 @@ func TestALoopKeepsAValueThatReplacesTheStateOfABranch(t *testing.T) {
 	require.Equal(t, "7", fmt.Sprint(id))
 }
 
+// The value of this round stays when branches arrive for one name and another
+// one of them still has the result of the round before.
+func TestALoopKeepsWhatOneOfSeveralBranchesStored(t *testing.T) {
+	for _, by := range []string{"a1", "a2"} {
+		steps := []*Step{
+			{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo("fork")}},
+			fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+			fstep("sa", "", goToAs("a1", "x1"), goToAs("a2", "x2")),
+			fstep("a1", "", goTo("merge")), fstep("a2", "", goTo("merge")), fstep("sb", "", goTo("merge")),
+			meet("merge", goTo("look"), "a", "b"),
+			{Name: "look", Activity: "look", Next: []*Edge{goTo("count")}}, fstep("end", ""),
+		}
+		for _, s := range steps {
+			if s.Name == by {
+				s.Activity, s.Store = "data", "b"
+			}
+		}
+		seen := views(t, append(steps, again(3, "fork")...))
+		require.Equal(t, 3, len(seen))
+		for i, state := range seen {
+			id, _ := getNestedField(state, "a.b.id")
+			require.Equal(t, "7", fmt.Sprint(id), fmt.Sprintf("stored by %s, round %d", by, i+1))
+		}
+	}
+}
+
+// An activity may change the map that it got and store it again.
+func TestALoopKeepsWhatAnActivityAddsToTheStateOfABranch(t *testing.T) {
+	seen := views(t, append([]*Step{
+		{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo("fork")}},
+		fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+		{Name: "sa", Activity: "note", Next: []*Edge{goTo("merge")}}, fstep("sb", "", goTo("merge")),
+		meet("merge", goTo("look"), "a", "b"),
+		{Name: "look", Activity: "look", Next: []*Edge{goTo("count")}}, fstep("end", ""),
+	}, again(2, "fork")...))
+	require.Equal(t, 2, len(seen))
+	note, _ := getNestedField(seen[1], "a.a.note")
+	require.Equal(t, "mine", note)
+}
+
+// A branch that sleeps or pauses knows afterwards what the joins stored.
+func TestALoopThatSleepsOrPausesStoresTheSame(t *testing.T) {
+	steps := func(hold *Step) []*Step {
+		hold.Name, hold.Next = "hold", []*Edge{goTo("rest")}
+		return append([]*Step{
+			{Name: "init", Activity: "one", Store: "round", Next: []*Edge{goTo("fork")}},
+			fstep("fork", "", goToAs("sa", "a"), goToAs("sb", "b")),
+			fstep("sa", "", goTo("hold")), hold, fstep("rest", "", goTo("merge")),
+			fstep("sb", "", goTo("merge")),
+			meet("merge", goTo("look"), "a", "b"),
+			{Name: "look", Activity: "look", Next: []*Edge{goTo("count")}}, fstep("end", ""),
+		}, again(3, "fork")...)
+	}
+	want := asJSON(t, views(t, steps(fstep("", ""))))
+	for name, hold := range map[string]*Step{
+		"a sleep": {Sleep: &SleepConfig{Duration: time.Millisecond}},
+		"a pause": {Pause: &PauseConfig{Reason: "hold"}},
+	} {
+		require.Equal(t, want, asJSON(t, views(t, steps(hold))), name)
+	}
+}
+
 // Only a loop needs to know what its joins stored.
 func TestCheckpointsWithoutALoopDoNotNameWhatJoinsStored(t *testing.T) {
 	for back, want := range map[string]bool{"": false, "fork": true} {
@@ -410,7 +502,7 @@ func TestAVariableThatIsWrittenAnewIsNoLongerOfAJoin(t *testing.T) {
 		"another value":            {func(s *BranchLocalState) { s.Set("a", map[string]any{"said": "x"}) }, "ab res.left"},
 		"a value with a join's in": {func(s *BranchLocalState) { s.Set("res", 1) }, "a ab"},
 		"deleted":                  {func(s *BranchLocalState) { s.Delete("a") }, "ab res.left"},
-		"the same value again":     {func(s *BranchLocalState) { s.Set("a", stored) }, "a ab res.left"},
+		"the same value again":     {func(s *BranchLocalState) { s.Set("a", stored) }, "ab res.left"},
 	} {
 		s := fresh()
 		c.do(s)
