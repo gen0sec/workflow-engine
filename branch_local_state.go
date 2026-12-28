@@ -16,6 +16,8 @@ type BranchLocalState struct {
 	mu        sync.RWMutex
 	inputs    map[string]any
 	variables map[string]any
+	// joined says which variables hold what a join stored.
+	joined map[string]*JoinedState
 }
 
 func NewBranchLocalState(inputs, variables map[string]any) *BranchLocalState {
@@ -29,6 +31,7 @@ func NewBranchLocalState(inputs, variables map[string]any) *BranchLocalState {
 func (s *BranchLocalState) Set(key string, value any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	forgetJoined(s.joined, key)
 	s.variables[key] = value
 }
 
@@ -37,6 +40,7 @@ func (s *BranchLocalState) Delete(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.variables, key)
+	forgetJoined(s.joined, key)
 }
 
 // Keys returns the names of all branch-local variables in sorted

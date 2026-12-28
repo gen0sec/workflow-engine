@@ -472,7 +472,7 @@ func (e *Execution) loadCheckpoint(ctx context.Context, priorExecutionID string)
 				return fmt.Errorf("step %q not found in workflow for branch %s", branchState.CurrentStep, id)
 			}
 			// Restore branch with its stored variables from checkpoint
-			e.addActiveBranch(id, e.createBranchWithVariables(id, currentStep, branchState.Variables))
+			e.addActiveBranch(id, e.createBranchWithVariables(id, currentStep, branchState.Variables, branchState.Joined))
 		}
 	}
 
@@ -1162,6 +1162,7 @@ func (s *executionState) registerBranch(parent *BranchState, at string, fresh bo
 		StartTime:           priorStart,
 		StepOutputs:         stepOutputs,
 		Variables:           br.Variables(), // Store branch's current variables
+		Joined:              br.Joined(),
 		Wait:                pendingWait,
 		PauseRequested:      pauseRequested,
 		PauseReason:         pauseReason,
@@ -1239,6 +1240,7 @@ func recordSnapshot(state *BranchState, snapshot branchSnapshot) {
 	// The next step comes with the variables the branch had when it
 	// moved there, so the two never come from different moments.
 	state.Variables = snapshot.Variables
+	state.Joined = snapshot.Joined
 	if snapshot.NextStep != "" {
 		state.CurrentStep = snapshot.NextStep
 	}
@@ -1284,6 +1286,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			state.EndTime = snapshot.EndTime
 			if activeBranch, exists := e.getActiveBranch(snapshot.BranchID); exists {
 				state.Variables = activeBranch.Variables()
+				state.Joined = activeBranch.Joined()
 			}
 		})
 		// Hard-suspend: remove from active branches so the run loop exits
@@ -1319,8 +1322,10 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 				state.ActivityHistory = nil
 				state.ActivityHistoryStep = ""
 				state.Variables = snapshot.Variables
+				state.Joined = snapshot.Joined
 			} else if activeBranch, exists := e.getActiveBranch(snapshot.BranchID); exists {
 				state.Variables = activeBranch.Variables()
+				state.Joined = activeBranch.Joined()
 			}
 		})
 		e.removeActiveBranch(snapshot.BranchID)
@@ -1344,6 +1349,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 			state.progressSeq = snapshot.Seq
 			state.CurrentStep = snapshot.NextStep
 			state.Variables = snapshot.Variables
+			state.Joined = snapshot.Joined
 			// The step that was left took its wait and history with it.
 			state.Wait = nil
 			state.ActivityHistory = nil
@@ -1358,7 +1364,7 @@ func (e *Execution) processBranchSnapshot(ctx context.Context, snapshot branchSn
 	for _, spec := range snapshot.NewBranches {
 		branchID := e.state.NewBranchID(snapshot.BranchID, spec.Name)
 		// Use the specific variables from the branch spec (copied from parent branch)
-		newBranches = append(newBranches, e.createFreshBranch(branchID, spec.Step, spec.Variables))
+		newBranches = append(newBranches, e.createFreshBranch(branchID, spec.Step, spec.Variables, spec.Joined))
 	}
 
 	// Store step output and update status
@@ -1535,6 +1541,7 @@ func (e *Execution) processJoinRequest(ctx context.Context, snapshot branchSnaps
 			state.CurrentStep = stepName // a resumed execution arrives here again
 			state.EndTime = snapshot.Timestamp
 			state.Variables = joinReq.Variables
+			state.Joined = joinReq.Joined
 			state.Wait = nil
 		}
 	})
@@ -2033,18 +2040,24 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step, block
 			continuing = arrived[i]
 		}
 	}
-	merged := e.mergeJoinedBranchState(step, arrived, blocked)
+	merged, mergedJoined := e.mergeJoinedBranchState(step, arrived, blocked)
 	before := e.state.GetBranchStates()
 	variables := copyMap(before[continuing].Variables)
 	if variables == nil {
 		variables = map[string]any{}
 	}
+	joined := maps.Clone(before[continuing].Joined)
+	if joined == nil {
+		joined = map[string]*JoinedState{}
+	}
 	for key, value := range merged {
 		variables[key] = value
+		forgetJoined(joined, key)
 	}
+	maps.Copy(joined, mergedJoined)
 	e.logger.Info("join completed", "step_name", step.Name, "arrived", arrived, "continuing_branch", continuing)
 
-	specs, err := e.evaluateJoinNextSteps(ctx, step, variables)
+	specs, err := e.evaluateJoinNextSteps(ctx, step, variables, joined)
 	if err != nil {
 		return fmt.Errorf("failed to evaluate next steps for join %q: %w", step.Name, err)
 	}
@@ -2058,12 +2071,12 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step, block
 	)
 	if len(specs) == 1 && specs[0].Name == "" {
 		// A single unnamed edge: the same branch goes on.
-		newBranches = []*branch{e.createBranchWithVariables(continuing, specs[0].Step, variables)}
+		newBranches = []*branch{e.createBranchWithVariables(continuing, specs[0].Step, variables, joined)}
 	} else {
 		parent, fresh = continuing, true
 		for _, spec := range specs {
 			branchID := e.state.NewBranchID(continuing, spec.Name)
-			newBranches = append(newBranches, e.createFreshBranch(branchID, spec.Step, spec.Variables))
+			newBranches = append(newBranches, e.createFreshBranch(branchID, spec.Step, spec.Variables, spec.Joined))
 		}
 	}
 	// Only a join with a Count can complete while a branch is on its way.
@@ -2076,6 +2089,7 @@ func (e *Execution) processJoinCompletion(ctx context.Context, step *Step, block
 				state.EndTime = now
 				if id == continuing {
 					state.Variables = variables
+					state.Joined = joined
 				}
 			}
 		}
@@ -2136,31 +2150,48 @@ func (e *Execution) lateBranches(step *Step, blocked bool) []string {
 
 // mergeJoinedBranchState stores the variables of each joined branch under its
 // mapped keys, or under the branch id when it has no mapping.
-func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked bool) map[string]any {
+func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked bool) (map[string]any, map[string]*JoinedState) {
 	states := e.state.GetBranchStates()
 	view := e.newJoinView(step, states, blocked)
 	there := view.there
+	clean := &roundCleaner{workflow: e.workflow, join: step.Name, done: map[cleanedValue]cleanedState{}}
 	// source returns the variables that stand for id: its own, or when it did
 	// not arrive, those of the branches it started that did. With several, the
 	// variables of the branch itself come first, then those of the branches it
 	// started in the order of their ids. A later one replaces an earlier one
-	// where they share a name.
-	source := func(id string) map[string]any {
+	// where they share a name, but not with a result of an earlier round.
+	source := func(id string) (map[string]any, map[string]*JoinedState) {
 		if !e.joinNamesBranch(step, id) {
-			return states[id].Variables
+			return states[id].Variables, states[id].Joined
 		}
 		from := view.arrivedFor(id)
 		if len(from) == 0 {
-			return states[id].Variables
+			return states[id].Variables, states[id].Joined
 		}
 		if len(from) == 1 {
-			return states[from[0]].Variables
+			return states[from[0]].Variables, states[from[0]].Joined
 		}
 		vars := make(map[string]any)
+		joined := make(map[string]*JoinedState)
+		fresh := make(map[string]bool)
 		for _, f := range from {
-			maps.Copy(vars, states[f].Variables)
+			ofRound, _ := clean.clean(states[f].Variables, states[f].Joined)
+			for name, value := range states[f].Variables {
+				if _, ok := ofRound[name]; ok {
+					fresh[name] = true
+				} else if fresh[name] {
+					continue
+				}
+				vars[name] = value
+				forgetJoined(joined, name)
+				for key, j := range states[f].Joined {
+					if key == name || inName(key, name) {
+						joined[key] = j
+					}
+				}
+			}
 		}
-		return vars
+		return vars, joined
 	}
 
 	joined := step.Join.Branches
@@ -2175,6 +2206,15 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked
 	}
 
 	merged := make(map[string]any)
+	stored := make(map[string]*JoinedState)
+	inLoop := e.inLoop(step)
+	store := func(name string, vars map[string]any, in map[string]*JoinedState) {
+		vars, in = clean.clean(vars, in)
+		setNestedField(merged, name, copyMap(vars))
+		if inLoop {
+			stored[name] = &JoinedState{By: step.Name, In: in}
+		}
+	}
 	mapped := make(map[string]bool)
 	for mappingKey, destination := range step.Join.BranchMappings {
 		branchID, variableName := e.parseBranchMapping(mappingKey)
@@ -2182,18 +2222,25 @@ func (e *Execution) mergeJoinedBranchState(step *Step, arrived []string, blocked
 			continue
 		}
 		mapped[branchID] = true
+		vars, in := source(branchID)
 		if variableName == "" {
-			setNestedField(merged, destination, copyMap(source(branchID)))
-		} else if value, exists := getNestedField(source(branchID), variableName); exists {
-			setNestedField(merged, destination, value)
+			store(destination, vars, in)
+		} else if value, exists := getNestedField(vars, variableName); exists {
+			in, byJoin := joinedIn(in, variableName)
+			if fields, ok := value.(map[string]any); ok && byJoin {
+				store(destination, fields, in)
+			} else {
+				setNestedField(merged, destination, value)
+			}
 		}
 	}
 	for _, branchID := range joined {
 		if there(branchID) && !mapped[branchID] {
-			setNestedField(merged, branchID, copyMap(source(branchID)))
+			vars, in := source(branchID)
+			store(branchID, vars, in)
 		}
 	}
-	return merged
+	return merged, stored
 }
 
 // joinNamesBranch reports whether the join lists id, in its branches or in a
@@ -2226,7 +2273,7 @@ func (e *Execution) parseBranchMapping(mappingKey string) (branchID, variableNam
 }
 
 // evaluateJoinNextSteps evaluates the next steps from a join step
-func (e *Execution) evaluateJoinNextSteps(ctx context.Context, step *Step, mergedVariables map[string]any) ([]branchSpec, error) {
+func (e *Execution) evaluateJoinNextSteps(ctx context.Context, step *Step, mergedVariables map[string]any, joined map[string]*JoinedState) ([]branchSpec, error) {
 	edges := step.Next
 	if len(edges) == 0 {
 		return nil, nil // No outgoing edges means execution is complete
@@ -2272,6 +2319,7 @@ func (e *Execution) evaluateJoinNextSteps(ctx context.Context, step *Step, merge
 		specs = append(specs, branchSpec{
 			Step:      nextStep,
 			Variables: copyMap(mergedVariables),
+			Joined:    joined,
 			Name:      edge.BranchName,
 		})
 	}
@@ -2311,7 +2359,7 @@ func (e *Execution) resetFailedBranches() error {
 			branchState.CurrentStep = currentStep.Name
 
 			// Recreate the execution branch
-			e.addActiveBranch(branchID, e.createBranchWithVariables(branchID, currentStep, branchState.Variables))
+			e.addActiveBranch(branchID, e.createBranchWithVariables(branchID, currentStep, branchState.Variables, branchState.Joined))
 
 			e.logger.Info("reset failed branch for resumption",
 				"branch_id", branchID,
@@ -2355,19 +2403,20 @@ func (e *Execution) createBranch(id string, step *Step) *branch {
 }
 
 // createBranchWithVariables creates a new branch with specific variables (used for branching)
-func (e *Execution) createBranchWithVariables(id string, step *Step, variables map[string]any) *branch {
-	return e.newBranchWith(id, step, variables, true)
+func (e *Execution) createBranchWithVariables(id string, step *Step, variables map[string]any, joined map[string]*JoinedState) *branch {
+	return e.newBranchWith(id, step, variables, joined, true)
 }
 
 // createFreshBranch creates a branch that starts now. An earlier branch of the
 // same name left its wait and pause in the state, and they are not this one's.
-func (e *Execution) createFreshBranch(id string, step *Step, variables map[string]any) *branch {
-	return e.newBranchWith(id, step, variables, false)
+func (e *Execution) createFreshBranch(id string, step *Step, variables map[string]any, joined map[string]*JoinedState) *branch {
+	return e.newBranchWith(id, step, variables, joined, false)
 }
 
-func (e *Execution) newBranchWith(id string, step *Step, variables map[string]any, inherit bool) *branch {
+func (e *Execution) newBranchWith(id string, step *Step, variables map[string]any, joined map[string]*JoinedState, inherit bool) *branch {
 	opts := e.branchOptions
-	opts.Variables = variables              // Use provided variables instead of initial state
+	opts.Variables = variables // Use provided variables instead of initial state
+	opts.Joined = joined
 	opts.UpdatesChannel = e.branchSnapshots // Set the updates channel for this branch
 	opts.ExecutionID = e.state.ID()
 	// Carry the branch's pending wait state forward so declarative
@@ -2415,6 +2464,7 @@ func (e *Execution) recordBranchProgress(branchID string) {
 		}
 		state.CurrentStep = p.progressStep
 		state.Variables = p.progressVars
+		state.Joined = p.progressJoined
 		for name, output := range outputs {
 			state.StepOutputs[name] = output
 		}

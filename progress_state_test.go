@@ -133,6 +133,20 @@ func TestACheckpointAfterAWaitTimedOutHasNoWait(t *testing.T) {
 	require.True(t, routed > 0)
 }
 
+// The variables of a branch and what joins stored in them are of one moment.
+func TestTheProgressOfABranchSaysWhatJoinsStored(t *testing.T) {
+	e, p := progressRig(t, &BranchState{
+		Status: ExecutionStatusRunning, CurrentStep: "n", StepOutputs: map[string]any{},
+		Joined: map[string]*JoinedState{"a": {By: "merge"}},
+	}, "n")
+	p.state.Set("a", "of the step")
+	p.markProgress()
+	e.recordBranchProgress("main")
+	got := e.state.GetBranchStates()["main"]
+	require.Equal(t, "of the step", got.Variables["a"])
+	require.Equal(t, 0, len(got.Joined))
+}
+
 func TestAResumedBranchKeepsItsStartAndAFreshOneGetsANewNumber(t *testing.T) {
 	e, _ := progressRig(t, &BranchState{Status: ExecutionStatusCompleted, CurrentStep: "n"}, "n")
 	step, _ := e.workflow.GetStep("n")

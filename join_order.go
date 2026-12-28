@@ -18,6 +18,8 @@ type joinOrder struct {
 
 	mu    sync.Mutex
 	reach map[[3]string]bool
+	// earlier has the answers of isOfEarlierRound.
+	earlier map[[2]string]bool
 
 	canMu  sync.Mutex
 	canHit map[[2]string]bool

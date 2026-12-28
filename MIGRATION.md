@@ -271,5 +271,10 @@ All accessors are nil-safe on the receiver.
   order in which they started, not in which they arrived.
 - The branch that goes on keeps its own variables, also in named edges after
   the join. Before, those got only the merged state.
+- In a loop, a join no longer stores its own result of the round before inside
+  the new one, nor that of a later join. `state.a.a`, and `state.a.c` with a `c`
+  that a later join stored, are gone; `state.a` and `state.c` stay.
+- Checkpoints have a new optional field `joined` for each branch. An older engine
+  ignores it.
 - Do not go back to an older version while branches wait at a join. See
   [checkpointing](documentation/checkpointing.md).
