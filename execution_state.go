@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -16,8 +17,9 @@ import (
 type EachState struct {
 	// Step is the name of the step.
 	Step string `json:"step"`
-	// Items are the items as the pass began with them.
-	Items []any `json:"items"`
+	// Items are the items as the pass began with them, as JSON. It is empty
+	// when JSON cannot hold them.
+	Items json.RawMessage `json:"items,omitempty"`
 	// Results holds the result of each item that finished, in order.
 	Results []any `json:"results"`
 }

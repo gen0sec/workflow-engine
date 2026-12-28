@@ -258,8 +258,12 @@ collection, one after the other, in the same branch:
 2. The activity executes with access to that variable.
 
 A checkpoint follows each item. A retry and a resume go on with the first item
-that did not finish, and with the same list. Each item has its own
-`Context.History` and its own wait. When the step runs again, as in a loop or
+that did not finish, and with the same list. A resume evaluates `Items` again,
+but uses the new list only when it equals the saved one: its values then keep
+their Go types. An activity MUST NOT change a result after it returned it,
+because a checkpoint can be written at any time.
+
+Each item has its own `Context.History` and its own wait. When the step runs again, as in a loop or
 after a catch, it begins with a new list and its first item.
 
 `Items` can be a slice, array, map, or scalar. The `script.EachValue`

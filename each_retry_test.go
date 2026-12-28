@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -191,4 +192,203 @@ func TestAPauseInTheMiddleOfAnEachStepKeepsItsPlace(t *testing.T) {
 	last := &itemRig{crashRig: crashRig{cps: [][]byte{paused(parked.cps[len(parked.cps)-1], false)}}}
 	noRunError(t, runPasses(t, last.registry(), &last.crashRig, true, steps))
 	require.Equal(t, []string{"two", "three"}, last.ran)
+}
+
+type place struct{ Name string }
+
+// A resume gives the items of the definition to the activity as they are, and
+// not as JSON returns them.
+func TestAResumeKeepsTheTypeOfTheItems(t *testing.T) {
+	items := []any{1000001, 1000002, place{"home"}, int64(9007199254740993)}
+	var got []any
+	fail := true
+	reg := resumeRegistry()
+	reg.MustRegister(ActivityFunc("item", func(_ Context, p map[string]any) (any, error) {
+		if fail && len(got) == 1 {
+			return nil, errors.New("boom")
+		}
+		got = append(got, p["it"])
+		return p["url"], nil
+	}))
+	steps := eachSteps(items, 0)
+	steps[1].Parameters["url"] = "/u/${state.it}"
+	steps = append([]*Step{fstep("list", "", goTo("each"))}, steps[1], fstep("look", ""))
+	first := &crashRig{}
+	require.Equal(t, ExecutionStatusFailed, runPasses(t, reg, first, false, steps).Status)
+	fail = false
+	second := newest(first)
+	noRunError(t, runPasses(t, reg, second, true, steps))
+	require.Equal(t, items, got)
+	require.Contains(t, second.done, "each=/u/1000002")
+}
+
+// JSON cannot hold every item. Such a list runs, and a resume finds it in the
+// definition.
+func TestAnItemThatJSONCannotHold(t *testing.T) {
+	steps := eachSteps([]any{func() {}, func() {}, func() {}}, 0)
+	steps[1].Activity = "own"
+	calls := 0
+	reg := (&itemRig{}).registry()
+	reg.MustRegister(ActivityFunc("own", func(_ Context, p map[string]any) (any, error) {
+		if _, ok := p["it"].(func()); !ok {
+			return nil, fmt.Errorf("got a %T", p["it"])
+		}
+		calls++
+		if calls == 2 {
+			return nil, errors.New("boom")
+		}
+		return calls, nil
+	}))
+	first := &crashRig{}
+	require.Equal(t, ExecutionStatusFailed, runPasses(t, reg, first, false, steps).Status)
+	require.Equal(t, 2, calls)
+	noRunError(t, runPasses(t, reg, newest(first), true, steps))
+	require.Equal(t, 4, calls)
+}
+
+// A pass keeps its list when the definition or a variable changes.
+func TestAResumeKeepsTheListOfThePass(t *testing.T) {
+	for name, items := range eachItems() {
+		t.Run(name, func(t *testing.T) {
+			first := &itemRig{failures: map[string]int{"two": 1}}
+			require.Equal(t, ExecutionStatusFailed, runPasses(t, first.registry(), &first.crashRig, false, eachSteps(items, 0)).Status)
+			second := &itemRig{crashRig: *newest(&first.crashRig)}
+			changed := any([]any{"four"})
+			if name == "an expression" {
+				changed = "state.gone"
+			}
+			noRunError(t, runPasses(t, second.registry(), &second.crashRig, true, eachSteps(changed, 0)))
+			require.Equal(t, []string{"two", "three"}, second.ran)
+		})
+	}
+}
+
+// Without its Each block, or under another name, the step begins again.
+func TestAResumeForgetsTheItemsOfAStepThatIsNowAnother(t *testing.T) {
+	first := &itemRig{failures: map[string]int{"two": 1}}
+	require.Equal(t, ExecutionStatusFailed, runPasses(t, first.registry(), &first.crashRig, false, eachSteps("state.list", 0)).Status)
+	cp := loadedCheckpoint(t, first.cps[len(first.cps)-1])
+	cp.BranchStates["main"].Each.Step = "another"
+	data, err := json.Marshal(cp)
+	require.NoError(t, err)
+	second := &itemRig{crashRig: crashRig{cps: [][]byte{data}}}
+	noRunError(t, runPasses(t, second.registry(), &second.crashRig, true, eachSteps("state.list", 0)))
+	require.Equal(t, []string{"one", "two", "three"}, second.ran)
+}
+
+// lostEntry is an activity log that refuses one entry.
+type lostEntry struct {
+	*crashRig
+	at int
+}
+
+func (l *lostEntry) LogActivity(ctx context.Context, e *ActivityLogEntry) error {
+	if l.at--; l.at == 0 {
+		return errors.New("the log is full")
+	}
+	return l.crashRig.LogActivity(ctx, e)
+}
+
+// An item is done when its activity is, also when the log refuses its entry.
+func TestAnItemIsNotRepeatedWhenTheLogFails(t *testing.T) {
+	rig := &itemRig{}
+	wf, err := New(Options{Name: "log", Steps: eachSteps("state.list", 2)})
+	require.NoError(t, err)
+	exec, err := NewExecution(wf, rig.registry(), WithScriptCompiler(newTestCompiler()), WithCheckpointer(rig),
+		WithActivityLogger(&lostEntry{&rig.crashRig, 3}))
+	require.NoError(t, err)
+	res, err := exec.Execute(t.Context())
+	require.NoError(t, err)
+	noRunError(t, res)
+	require.Equal(t, []string{"one", "two", "three"}, rig.ran)
+	require.Equal(t, lookedAt, rig.done[len(rig.done)-1])
+
+	// Without a retry the run fails, and a resume does not repeat it either.
+	steps, first := eachSteps("state.list", 0), &itemRig{}
+	wf, err = New(Options{Name: "log", Steps: steps})
+	require.NoError(t, err)
+	exec, err = NewExecution(wf, first.registry(), WithScriptCompiler(newTestCompiler()), WithCheckpointer(first),
+		WithActivityLogger(&lostEntry{&first.crashRig, 3}))
+	require.NoError(t, err)
+	res, err = exec.Execute(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, ExecutionStatusFailed, res.Status)
+	second := &itemRig{crashRig: *newest(&first.crashRig)}
+	noRunError(t, runPasses(t, second.registry(), &second.crashRig, true, steps))
+	require.Equal(t, []string{"three"}, second.ran)
+	require.Equal(t, lookedAt, second.done[len(second.done)-1])
+}
+
+// An activity may change its item while another branch saves. Only the race
+// detector sees the fault.
+func TestAnActivityMayChangeItsItem(t *testing.T) {
+	reg := resumeRegistry()
+	reg.MustRegister(ActivityFunc("change", func(_ Context, p map[string]any) (any, error) {
+		m := p["it"].(map[string]any)
+		for i := range 200 {
+			m[fmt.Sprint(i)] = i
+			time.Sleep(10 * time.Microsecond)
+		}
+		return nil, nil
+	}))
+	items := []any{map[string]any{"n": 1}, map[string]any{"n": 2}, map[string]any{"n": 3}}
+	steps := []*Step{
+		fstep("one", "", goToAs("each", "a"), goToAs("s0", "b")),
+		{Name: "each", Activity: "change", Each: &Each{Items: items, As: "it"}, Parameters: map[string]any{"it": "${state.it}"}},
+	}
+	for i := range 20 {
+		s := fstep(fmt.Sprintf("s%d", i), "")
+		if i < 19 {
+			s.Next = []*Edge{goTo(fmt.Sprintf("s%d", i+1))}
+		}
+		steps = append(steps, s)
+	}
+	rig := &crashRig{}
+	noRunError(t, runPasses(t, reg, rig, false, steps))
+}
+
+// The variable of the items gets back the value that it had before the step.
+func TestTheItemVariableGetsItsValueBack(t *testing.T) {
+	steps := append([]*Step{{Name: "init", Activity: "one", Store: "it", Next: []*Edge{goTo("list")}}}, eachSteps("state.list", 0)...)
+	first := &itemRig{}
+	noRunError(t, runPasses(t, first.registry(), &first.crashRig, false, steps))
+	want := first.done[len(first.done)-1]
+	require.Equal(t, "look=[made one made two made three]one two three 1 true", want)
+	for i := range first.cps {
+		if state := loadedCheckpoint(t, first.cps[i]).BranchStates["main"]; state.CurrentStep == "each" {
+			require.Equal(t, "1", fmt.Sprint(state.Variables["it"]), fmt.Sprintf("checkpoint %d", i))
+		}
+		second := &itemRig{crashRig: crashRig{cps: first.cps, resume: i}}
+		noRunError(t, runPasses(t, second.registry(), &second.crashRig, true, steps))
+		done := slices.Concat(first.done[:first.seen[i]], second.done)
+		require.Equal(t, want, done[len(done)-1], fmt.Sprintf("checkpoint %d", i))
+	}
+}
+
+// A pause between two passes of a step saves nothing of the first one.
+func TestAPauseAfterAnEachStepLeavesNoItems(t *testing.T) {
+	steps := eachSteps("state.list", 0)
+	steps[1].Next = []*Edge{goToIf("each", `state.sum == "one two three "`), goToIf("look", `state.sum != "one two three "`)}
+	rig := &itemRig{}
+	reg := rig.registry()
+	inner, _ := reg.Get("item")
+	steps[1].Activity = "pausing"
+	var exec *Execution
+	reg.MustRegister(ActivityFunc("pausing", func(ctx Context, p map[string]any) (any, error) {
+		if len(rig.ran) == 2 {
+			require.NoError(t, exec.PauseBranch("main", "hold"))
+		}
+		return inner.Execute(ctx, p)
+	}))
+	wf, err := New(Options{Name: "pause", Steps: steps})
+	require.NoError(t, err)
+	exec, err = NewExecution(wf, reg, WithScriptCompiler(newTestCompiler()), WithCheckpointer(rig), WithExecutionID("pause"))
+	require.NoError(t, err)
+	res, err := exec.Execute(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, ExecutionStatusPaused, res.Status)
+	require.Equal(t, []string{"one", "two", "three"}, rig.ran)
+	state := loadedCheckpoint(t, rig.cps[len(rig.cps)-1]).BranchStates["main"]
+	require.Equal(t, "each", state.CurrentStep)
+	require.True(t, state.Each == nil, "the second pass begins with the first item")
 }

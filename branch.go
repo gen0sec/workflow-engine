@@ -2,11 +2,13 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -146,7 +148,9 @@ type branch struct {
 	// each is how far the branch is in the Each block of its step, and
 	// restoreAs puts back what the item variable replaced. Only the branch
 	// goroutine touches them.
-	each      *EachState
+	each *EachState
+	// eachItems are the items of that block, as the activity gets them.
+	eachItems []any
 	restoreAs func(vars map[string]any)
 	startTime time.Time
 	endTime   time.Time
@@ -281,7 +285,7 @@ func (p *branch) markProgress() map[string]any {
 // leaveStep drops what belongs to the pass of the step that the branch leaves.
 func (p *branch) leaveStep() {
 	p.initialWait = nil
-	p.each = nil
+	p.each, p.eachItems = nil, nil
 }
 
 // advance reports a move to another step that finished no step: a catch
@@ -1078,13 +1082,11 @@ func (p *branch) evaluateTemplateString(ctx context.Context, template string) (s
 func (p *branch) executeStepEach(ctx context.Context, step *Step) (any, error) {
 	each := step.Each
 
-	// A retry and a resume go on with the items that they find.
-	if p.each == nil {
-		items, err := p.resolveEachItems(ctx, each)
-		if err != nil {
+	// A retry goes on with the items that it finds.
+	if p.eachItems == nil {
+		if err := p.beginEach(ctx, step); err != nil {
 			return nil, fmt.Errorf("failed to resolve each items: %w", err)
 		}
-		p.each = &EachState{Step: step.Name, Items: items, Results: []any{}}
 	}
 
 	// Look up activity in registry
@@ -1128,7 +1130,7 @@ func (p *branch) executeStepEach(ctx context.Context, step *Step) (any, error) {
 	defer func() { p.restoreAs = nil }()
 
 	// Execute for each item that did not finish yet
-	for _, item := range p.each.Items[len(p.each.Results):] {
+	for _, item := range p.eachItems[min(len(p.each.Results), len(p.eachItems)):] {
 		// Prepare additional parameters for this iteration
 		if each.As != "" {
 			p.state.Set(each.As, item)
@@ -1167,6 +1169,48 @@ func (p *branch) executeStepEach(ctx context.Context, step *Step) (any, error) {
 		p.state.Set(varName, results)
 	}
 	return results, nil
+}
+
+// beginEach finds the items of the Each block. A resumed pass keeps its list.
+// JSON changes the type of some values, so it takes the items of the
+// definition as long as they are the same as the saved ones.
+func (p *branch) beginEach(ctx context.Context, step *Step) error {
+	items, err := p.resolveEachItems(ctx, step.Each)
+	if p.each != nil && len(p.each.Items) > 0 {
+		var saved []any
+		if err := json.Unmarshal(p.each.Items, &saved); err != nil {
+			return err
+		}
+		if err != nil || !sameAsJSON(items, saved) {
+			items = saved
+		}
+		p.eachItems = items
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	p.eachItems = items
+	if p.each == nil {
+		p.each = &EachState{Step: step.Name, Results: []any{}}
+		if data, err := json.Marshal(items); err == nil {
+			p.each.Items = data
+		} else {
+			p.logger.Warn("the items cannot be saved, a resume takes them from the definition again",
+				"step_name", step.Name, "error", err)
+		}
+	}
+	return nil
+}
+
+// sameAsJSON reports whether items come back from JSON as saved.
+func sameAsJSON(items, saved []any) bool {
+	data, err := json.Marshal(items)
+	if err != nil {
+		return false
+	}
+	var back []any
+	return json.Unmarshal(data, &back) == nil && reflect.DeepEqual(back, saved)
 }
 
 // finishItem notes that an item of an Each block finished, together with the

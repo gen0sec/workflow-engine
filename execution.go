@@ -2560,20 +2560,22 @@ func (e *Execution) executeActivity(ctx context.Context, stepName, branchID stri
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
 
+	// The branch's own record is brought up to the step it is in, with the
+	// variables it had when it began that step: a resume then repeats this
+	// activity, never skips it. An item of an Each block that finished is done,
+	// and is not repeated, also when the log refuses its entry.
+	if p, ok := e.getActiveBranch(branchID); ok && err == nil {
+		p.finishItem(result)
+	}
+	e.recordBranchProgress(branchID)
+
 	// Log activity execution
 	if logErr := e.activityLogger.LogActivity(ctx, logEntry); logErr != nil {
 		e.logger.Error("failed to log activity", "error", logErr)
 		return nil, logErr
 	}
 
-	// Checkpoint after activity execution. The branch's own record is
-	// brought up to the step it is in, with the variables it had when it
-	// began that step: a resume then repeats this activity, never skips it.
-	// An item of an Each block that finished is done, and is not repeated.
-	if p, ok := e.getActiveBranch(branchID); ok && err == nil {
-		p.finishItem(result)
-	}
-	e.recordBranchProgress(branchID)
+	// Checkpoint after activity execution.
 	if checkpointErr := e.saveCheckpoint(ctx); errors.Is(checkpointErr, errRunReturned) {
 		e.logger.Warn("activity finished after the run returned", "step_name", stepName, "branch_id", branchID)
 		return nil, checkpointErr
